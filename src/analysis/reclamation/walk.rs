@@ -1078,7 +1078,10 @@ impl Builder<'_> {
     fn note_operand_effects(&mut self, lhs: &Expr, rhs: &Expr, left: Node, right: Node) {
         let lhs_ty = self.expression_type(lhs);
         let rhs_ty = self.expression_type(rhs);
-        if lhs_ty.as_ref().is_some_and(|ty| self.has_user_operators(ty)) {
+        if lhs_ty
+            .as_ref()
+            .is_some_and(|ty| self.has_user_operators(ty))
+        {
             self.unsupported();
             self.capture(&[left, right]);
         } else if lhs_ty.is_none() || rhs_ty.is_none() {
@@ -1488,17 +1491,22 @@ impl Builder<'_> {
         if !self.graph.bodies.contains_key(target) {
             return;
         }
-        let args = arguments.iter().map(|arg| {
-            let parameter = projection_root_and_path(arg).and_then(|(root, _)| match root {
-                Expr::Identifier(name) => self.parameter_index(name),
-                _ => None,
-            });
-            let local = match arg {
-                Expr::Identifier(name) if !self.param_names.contains(name) => self.bindings.get(name).copied(),
-                _ => None,
-            };
-            Argument { parameter, local }
-        }).collect();
+        let args = arguments
+            .iter()
+            .map(|arg| {
+                let parameter = projection_root_and_path(arg).and_then(|(root, _)| match root {
+                    Expr::Identifier(name) => self.parameter_index(name),
+                    _ => None,
+                });
+                let local = match arg {
+                    Expr::Identifier(name) if !self.param_names.contains(name) => {
+                        self.bindings.get(name).copied()
+                    }
+                    _ => None,
+                };
+                Argument { parameter, local }
+            })
+            .collect();
         self.graph.publication.call(self.owner, target, args);
     }
 
@@ -1514,7 +1522,12 @@ impl Builder<'_> {
     }
 
     fn parameter_index(&self, name: &str) -> Option<usize> {
-        self.graph.bodies.get(self.owner)?.0.iter().position(|(param, _)| param == name)
+        self.graph
+            .bodies
+            .get(self.owner)?
+            .0
+            .iter()
+            .position(|(param, _)| param == name)
     }
 
     fn free_member_target(&self, name: &str, arguments: &[Expr]) -> Option<String> {

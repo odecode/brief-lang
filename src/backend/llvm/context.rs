@@ -82,6 +82,10 @@ pub struct CompilerContext {
     /// 2026-08-06 (fix): closures collected during emission, emitted as
     /// top-level functions at the end of the module.
     pub pending_closures: Vec<PendingClosure>,
+    /// 2026-12-02 (#202 re-disposition): defn-name → fn-typed-param bridges —
+    /// per-defn shim functions that adapt the boxed-i64 closure ABI to the
+    /// defn's native ABI, queued during emission, emitted at module end.
+    pub pending_defn_bridges: Vec<PendingDefnBridge>,
     /// 2026-08-04 (out-observability plan): names whose calls are liveness
     /// roots (`out defn`/`out node`/`out txn`) or whose reads/writes are live
     /// (`out`/`vol` lets). Frontend-computed into AnalysisResults; copied here
@@ -699,6 +703,7 @@ impl CompilerContext {
             field_to_meta_idx: HashMap::new(),
             global_free_after: HashMap::new(),
             pending_closures: Vec::new(),
+            pending_defn_bridges: Vec::new(),
             observable_names: std::collections::HashSet::new(),
             coll_safe_txns: std::collections::HashSet::new(),
             coll_pregrow: std::collections::HashMap::new(),
@@ -883,6 +888,21 @@ pub struct PendingClosure {
     /// 2026-11-09 (H5 seam refactor): closure bodies are HIR.
     pub body: crate::hir::expr::HirExpr,
     pub free_vars: Vec<String>,
+}
+
+/// 2026-12-02 (#202 re-disposition): a defn name passed as a function value.
+/// The closure ABI is fully boxed i64 (`define i64 @briev_closure_N(ptr %env,
+/// i64 %p..)`) while a defn's ABI is native widths (+ hidden state/sret for
+/// stateful shapes), so env slot 0 must point at a BRIDGE that unboxes the
+/// args, calls the defn, and boxes the result — never at the defn itself.
+#[derive(Debug, Clone)]
+pub struct PendingDefnBridge {
+    pub symbol: String,
+    pub defn: String,
+    /// The defn's declared parameter types (boxed i64 in, native out).
+    pub param_tys: Vec<crate::ast::Type>,
+    /// The defn's declared return type (native in, boxed i64 out).
+    pub ret_ty: crate::ast::Type,
 }
 
 /// 2026-08-06 (fix): the free variables a closure captures — every identifier
@@ -1296,6 +1316,13 @@ pub struct FunctionContext {
     /// emit_definition), so in-loop struct literals hoist to the preheader.
     pub defer_struct_allocas: bool,
 
+    /// 2026-12-01 (#190): a struct literal in a match arm that RETURNS the
+    /// struct must be heap-allocated, not stack-allocated. The stack frame
+    /// image dies when the function returns, so a `ptrtoint` handle to it
+    /// would be a dangling pointer. This flag forces heap placement while
+    /// set (emitted by `emit_match` before each arm body).
+    pub match_arm_return_struct: bool,
+
     /// 2026-07-31 (A5): active obj-member `self` binding — (struct type name,
     /// self pointer register). While set, a bare identifier naming a slot of
     /// the struct resolves to `getelementptr self + offset` + load (read) or
@@ -1421,6 +1448,14 @@ pub struct FunctionContext {
     /// 2026-10-21 (B0 nested enum layout): concrete enum instance expected at
     /// the current expression site (empty = unknown/boxed fallback).
     pub expected_enum_type: Option<crate::ast::Type>,
+    /// 2026-12-02 (issue #196): the APPLIED expected type of a generic struct
+    /// being constructed at the current site (`let b: Box<S> = Box { .. }`).
+    /// When set and it names this literal's base, the struct image uses the
+    /// substituted (mono) layout instead of the base generic's — so a field of
+    /// the concrete param type stores the same way the projection resolves it.
+    /// Threading: set at the let site, consumed (and cleared) by the image
+    /// allocator. Undo: drop the field + the resolve_struct_mono consumer.
+    pub expected_struct_type: Option<crate::ast::Type>,
     /// 2026-10-29 (enum value model groundwork): representation of registers
     /// known to carry a concrete enum value rather than a legacy handle.
     /// Groundwork only; codegen does not consume this yet.
@@ -1901,6 +1936,7 @@ impl FunctionContext {
             enum_out_busy: false,
             object_return_context: false,
             expected_enum_type: None,
+            expected_struct_type: None,
             item_return_type: None,
             sret_call_slots: HashMap::new(),
             sret_call_slot: None,
@@ -1931,6 +1967,7 @@ impl FunctionContext {
             struct_literal_allocas: HashMap::new(),
             pending_struct_allocas: Vec::new(),
             defer_struct_allocas: false,
+            match_arm_return_struct: false,
             self_binding: None,
             current_dyn_collection: None,
             dyn_boxed_bindings: std::collections::HashMap::new(),
@@ -2062,6 +2099,7 @@ impl FunctionContext {
         self.enum_return_context = false;
         self.enum_out_busy = false;
         self.expected_enum_type = None;
+        self.expected_struct_type = None;
         self.item_return_type = None;
         self.sret_call_slot = None;
         self.hoisted_sret_params.clear();

@@ -142,7 +142,7 @@ defn append_float(builder: StringBuilder, f: Float)
 
 // to_string - copy the buffered bytes ONCE into a fresh owned String. The
 // builder is left usable; the returned String shares nothing with it.
-defn to_string(builder: StringBuilder)
+defn builder_to_string(builder: StringBuilder)
     [true]
     [CharCount#(term) == builder.chars && term::Length == builder.used]
     -> String
@@ -155,6 +155,32 @@ defn to_string(builder: StringBuilder)
     let owned: String = (buf as Data) as String;
     Free#(buf as Ptr<Bit<8>>);
     term owned;
+};
+
+// builder_free - release the builder's backing buffer. Call exactly once,
+// after the last to_string/builder_to_string and only when the builder will
+// not be reused. The buffer comes from Alloc# (not Malloc#), so it is tracked
+// by the region; this explicit free matters for escape-barrier callables.
+// 2026-12-04 (#216 follow-up): terminal conversion sites that discard the
+// builder must release the backing; otherwise each completed builder retains
+// its buffer for the process lifetime.
+defn builder_free(builder: StringBuilder) [true] -> Void {
+    Free#(builder.ptr as Ptr);
+    term;
+};
+
+// into_string - builder_to_string + builder_free: for a builder that is NOT
+// reused. Same contract as builder_to_string, plus the buffer release. A
+// builder that is appended to after the call must keep builder_to_string
+// (builder_free makes a later append a use-after-free).
+defn into_string(builder: StringBuilder)
+    [true]
+    [CharCount#(term) == builder.chars && term::Length == builder.used]
+    -> String
+{
+    let s: String = builder_to_string(builder);
+    builder_free(builder);
+    term s;
 };
 
 // clear - reset the builder to empty, keeping its capacity for reuse.

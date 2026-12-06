@@ -12,8 +12,8 @@ use crate::ast::{Expr, Statement, TopLevel};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod closed;
-pub(crate) mod publication;
 mod node_set;
+pub(crate) mod publication;
 mod socket_effects;
 mod storage;
 mod walk;
@@ -232,10 +232,7 @@ impl Graph {
         // that built an enum value became `unsupported` and propagated to a
         // barrier. Recognize both separators so the leaf matches the
         // registered variant name.
-        let leaf = name
-            .rsplit([':', '.'])
-            .next()
-            .unwrap_or(name);
+        let leaf = name.rsplit([':', '.']).next().unwrap_or(name);
         self.constructors.contains(leaf).then(|| leaf.into())
     }
 
@@ -297,7 +294,8 @@ impl Graph {
     }
 
     fn solve(&mut self) {
-        self.publication.resolve(&mut self.incoming_store_owners, &mut self.publish_call_args);
+        self.publication
+            .resolve(&mut self.incoming_store_owners, &mut self.publish_call_args);
         while self.propagate_once() {}
         for constraint in self.constraints.clone() {
             match constraint {
@@ -445,11 +443,28 @@ impl Graph {
             }
             if let Some(owner) = self.allocation_owner.get(root) {
                 plan.escape_barriers.insert(owner.clone());
+                // 2026-12-05 (#220 R1): a barrier without a recorded reason
+                // is an unexplained suspend. Seed the reason at barrier
+                // time; assert_plan_soundness catches anything that slips
+                // through a future edit.
+                plan.reasons
+                    .entry(owner.clone())
+                    .or_insert("region-owned allocation escapes the region".into());
             }
         }
         plan.escape_barriers
             .extend(self.unsupported.iter().cloned());
+        for name in self.unsupported.iter() {
+            plan.reasons
+                .entry(name.clone())
+                .or_insert("intrinsic effects are not modelled".into());
+        }
         let publishers: BTreeSet<String> = self.incoming_store_owners.iter().cloned().collect();
+        for name in publishers.iter() {
+            plan.reasons
+                .entry(name.clone())
+                .or_insert("publishes storage into a receiver parameter".into());
+        }
         plan.publish_only = publishers
             .difference(&plan.escape_barriers)
             .cloned()
@@ -883,6 +898,27 @@ fn render_constraint(constraint: &Constraint, names: &mut BTreeMap<Node, usize>)
     }
 }
 
+/// 2026-12-05 (#220 R1): D31 is a REPORTING contract — a barrier is legal
+/// only when the plan explains it. `plan.barriers` is seeded by the
+/// escape/unsupported/publish sets and then extended by `classify`; any
+/// barrier without a `reasons` entry is an unexplained suspend: the
+/// compiler asserts a reclamation it cannot justify, which is strictly
+/// worse than a reported fallback. The escape and unsupported reasons are
+/// seeded at barrier time in `plan()`; `classify` records its own.
+/// Undo: delete this assertion and the `plan.reasons` seeding in
+/// `plan()`/`classify`.
+pub fn assert_plan_soundness(result: &ReclamationPlan) {
+    let missing: Vec<&String> = result
+        .barriers
+        .iter()
+        .filter(|name| !result.reasons.contains_key(*name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "reclamation barrier without a recorded reason: {missing:?}"
+    );
+}
+
 pub fn analyze(
     items: &[TopLevel],
     live: &std::collections::HashSet<String>,
@@ -990,6 +1026,7 @@ pub fn analyze(
         .iteration_regions
         .retain(|owner| result.regions.contains(owner));
     accumulator.finish_mutating(&mut result);
+    assert_plan_soundness(&result);
     result
 }
 
@@ -1071,8 +1108,13 @@ impl Accumulator {
         }
         self.publish_uncovered
             .extend(graph.publish_uncovered.iter().cloned());
-        if let Some(reason) = plan.reasons.get(owner) {
-            result.reasons.insert(owner.to_string(), reason.clone());
+        // 2026-12-05 (#220 R1): a root's plan records reasons for barriers it
+        // seeded (escape owners, unsupported, publishers) and classified,
+        // which may include other callables. Merge the whole map so the
+        // accumulated plan stays consistent with `result.barriers`; first
+        // reason in sorted-owner order wins.
+        for (name, reason) in &plan.reasons {
+            result.reasons.entry(name.clone()).or_insert(reason.clone());
         }
     }
 
@@ -1922,5 +1964,41 @@ mod tests {
         );
         assert!(plan.regions.contains("inspect"), "{plan:?}");
         assert!(!plan.barriers.contains("inspect"));
+    }
+
+    /// 2026-12-05 (#220 R1): a barrier without a recorded reason is an
+    /// unexplained suspend — the D31 reporting contract demands an entry in
+    /// `reasons` for every barrier. The post-pass is the counter-check:
+    /// it fails on a plan a future edit could produce.
+    #[test]
+    fn barrier_without_reason_is_a_soundness_failure() {
+        let mut plan = ReclamationPlan::default();
+        plan.barriers.insert("mystery".into());
+        assert!(plan.reasons.is_empty());
+        assert!(std::panic::catch_unwind(|| assert_plan_soundness(&plan)).is_err());
+    }
+
+    /// 2026-12-05 (#220 R1): seeded reasons pass soundness — the escape,
+    /// unsupported, and publish seeds all carry a recorded reason, so the
+    /// post-pass accepts them.
+    #[test]
+    fn seeded_reasons_pass_soundness() {
+        let mut plan = ReclamationPlan::default();
+        plan.barriers.insert("escaping".into());
+        plan.reasons.insert(
+            "escaping".into(),
+            "region-owned allocation escapes the region".into(),
+        );
+        plan.barriers.insert("unmodelled".into());
+        plan.reasons.insert(
+            "unmodelled".into(),
+            "intrinsic effects are not modelled".into(),
+        );
+        plan.barriers.insert("publisher".into());
+        plan.reasons.insert(
+            "publisher".into(),
+            "publishes storage into a receiver parameter".into(),
+        );
+        assert_plan_soundness(&plan);
     }
 }

@@ -416,6 +416,46 @@ contracts.
   timing-only verification missed a 3-day fill corruption (dd5f5e26, 2026-09-08;
   BUGS.md). Emitted-SPIR-V bitwise ops are additionally pinned by
   `coopmat_fill_bitwise_rhs_are_mask_consts`.
+- **Branch hygiene (2026-12-03)**: branches are temporary work surfaces, not
+  permanent artifacts. After a branch is merged into main, delete it locally and
+  on the remote (`git branch -d <name>` + `git push origin --delete <name>`).
+  Experiment branches that are rejected (superseded by general machinery, or
+  explicitly abandoned) must be documented in a plan file under
+  `.opencode/plans/` — record what the experiment did and why it was rejected,
+  so the knowledge is not lost when the branch is deleted. Stale unmerged
+  branches (docs-only commits, merge-only commits, superseded feature branches)
+  should be deleted after verifying their commits are either already in main or
+  explicitly not needed. Fork remotes (`fork/`, `otto/`, `otto2/`) belong to
+  contributors — do not delete them. The first cleanup (2026-12-03) deleted 36
+  local branches + 23 remote branches; see
+  `.opencode/plans/2026-12-03-branch-cleanup.md` for the full record.
+- **Git workflow: branch consolidation (2026-12-03)**:
+  - **Conflict prediction:** `git merge-tree <main> <branch>` is a *merge-check*
+    (is the branch already merged?), not a *conflict-predictor*. It reports "0
+    conflicts" when the branch's files are unchanged relative to the merge base,
+    but actual merges can still conflict if main has moved forward. For actual
+    conflict prediction, use a dry-run merge: `git merge --no-commit --no-ff
+    <branch>` then `git merge --abort`. Or use `-X ours` / `-X theirs` which
+    resolve conflicts automatically.
+  - **Consolidation strategy:** For experimental branches where main is the
+    authoritative version, use `git merge -X ours <branch>`. This resolves every
+    conflict in favor of main: new files from the branch land (no conflict),
+    modified files take main's version on conflict. For feature branches where
+    the branch is the authoritative version, use `git merge -X theirs <branch>`
+    or resolve conflicts manually. Always run `cargo build` + `bash
+    scripts/gate.sh quick` after a merge to verify the compiler isn't broken.
+  - **Local-only branch safety:** Before deleting a local-only branch (no
+    remote), either: (1) push it to the remote first (`git push origin
+    <branch>`) so it can be recovered, or (2) verify its code is already in main
+    (via content check, not just `merge-tree`). Use `git branch -D <branch>`
+    only after verifying the branch is either fully merged or explicitly
+    rejected. Document rejected experiments in `.opencode/plans/` before
+    deleting.
+  - **Verification after merge:** `cargo build` (no new warnings), `bash
+    scripts/gate.sh quick` (tests pass), `git push origin HEAD:main` (land the
+    merge), `git branch -d <branch>` (delete the local branch), `git push origin
+    --delete <branch>` (delete the remote branch, if it exists). See
+    `.opencode/plans/2026-12-03-git-workflow-doctrine.md` for the full record.
 - **System-level changes**: trace the full data flow; verify claims in source
   (file:line), not memory; check `git diff --stat` between eras; map ALL
   benchmarks not just the regressed one; identify every gate on the path and the

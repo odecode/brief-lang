@@ -197,6 +197,7 @@ pub fn analyze(
         .iteration_regions
         .retain(|owner| result.regions.contains(owner));
     accumulator.finish_mutating(&mut result);
+    crate::analysis::reclamation::assert_plan_soundness(&result);
     result
 }
 
@@ -278,8 +279,11 @@ impl Accumulator {
         }
         self.publish_uncovered
             .extend(graph.publish_uncovered.iter().cloned());
-        if let Some(reason) = plan.reasons.get(owner) {
-            result.reasons.insert(owner.to_string(), reason.clone());
+        // 2026-12-05 (#220 R1): mirror the AST absorb — merge the whole
+        // reason map so the accumulated plan stays consistent with
+        // `result.barriers`; first reason in sorted-owner order wins.
+        for (name, reason) in &plan.reasons {
+            result.reasons.entry(name.clone()).or_insert(reason.clone());
         }
     }
 
@@ -316,6 +320,20 @@ impl Accumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2026-12-05 (#220 R1): the HIR plan must pass the same counter-check
+    /// as the AST plan — both walkers share one soundness post-pass, so a
+    /// barrier seeded without a reason on either side fails the build.
+    #[test]
+    fn hir_barrier_without_reason_is_a_soundness_failure() {
+        let mut plan = crate::analysis::reclamation::ReclamationPlan::default();
+        plan.barriers.insert("mystery".into());
+        assert!(plan.reasons.is_empty());
+        assert!(
+            std::panic::catch_unwind(|| crate::analysis::reclamation::assert_plan_soundness(&plan))
+                .is_err()
+        );
+    }
 
     fn hir(src: &str) -> HirProgram {
         let tokens = crate::lexer::tokenize(src).expect("tokenize");

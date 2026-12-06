@@ -103,6 +103,85 @@ fn printed_allocations_are_reclaimed() {
     );
 }
 
+/// 2026-12-05 (#220 R3): the 2-arg `Alloc#` form (pool selector) is not a
+/// lifetime — it must not be an escape barrier. The arena-pool fixture
+/// allocates through the 2-arg form in a loop and pins that RSS stays flat.
+#[test]
+fn two_arg_alloc_is_not_an_escape_barrier() {
+    let (_directory, binary) = build_native_fixture("reclamation_arena_pool");
+    let result = Command::new("timeout")
+        .arg("120")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success(),
+        "arena-pool RSS probe failed ({:?}):\n{}",
+        result.status,
+        stdout
+    );
+    assert!(
+        stdout.ends_with("arena_regions_ok\n"),
+        "unexpected tail: {:?}",
+        &stdout[stdout.len().saturating_sub(64)..]
+    );
+}
+
+/// 2026-12-04 (#220 R4b): `into_string` is the consuming builder form
+/// (builder_to_string + builder_free). Under the native region model the
+/// builder's Malloc block is reclaimed with the owning region even without
+/// the call; the explicit release matters for escape-barrier callables, where
+/// it is the only release point. This loop pins that the build-and-convert
+/// shape stays RSS-flat and that Malloc# blocks remain region-tracked.
+#[test]
+fn string_builder_conversions_stay_a_reclaimable_region() {
+    let (_directory, binary) = build_native_fixture("reclamation_string_builder");
+    let result = Command::new("timeout")
+        .arg("120")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success(),
+        "string-builder RSS probe failed ({:?}):\n{}",
+        result.status,
+        stdout
+    );
+    assert!(
+        stdout.ends_with("string_builder_regions_ok\n"),
+        "unexpected tail: {:?}",
+        &stdout[stdout.len().saturating_sub(64)..]
+    );
+}
+
+/// 2026-12-04 (#220 R4a): `coll_resize` must `Free#` the abandoned backing
+/// after the `Copy#`, guarded by `coll_arena_owns`. The fixture resizes a
+/// collection in a loop and pins that RSS stays flat — the pre-fix shape
+/// leaked one old backing per iteration (exit 3, not 0).
+#[test]
+fn coll_resize_releases_the_abandoned_backing() {
+    let (_directory, binary) = build_native_fixture("reclamation_coll_resize");
+    let result = Command::new("timeout")
+        .arg("120")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success(),
+        "coll-resize RSS probe failed ({:?}):\n{}",
+        result.status,
+        stdout
+    );
+    assert!(
+        stdout.ends_with("resize_regions_ok\n"),
+        "unexpected tail: {:?}",
+        &stdout[stdout.len().saturating_sub(64)..]
+    );
+}
+
 fn assert_memcheck_if_available(binary: &std::path::Path) {
     if Command::new("valgrind").arg("--version").output().is_err() {
         return;

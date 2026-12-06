@@ -121,10 +121,7 @@ impl Graph {
     pub(super) fn constructor_key(&self, name: &str) -> Option<String> {
         // 2026-12-04: parity with the AST walk — a variant constructor is
         // qualified with `::` (`Role::Assistant`), not `.`. See the AST note.
-        let leaf = name
-            .rsplit([':', '.'])
-            .next()
-            .unwrap_or(name);
+        let leaf = name.rsplit([':', '.']).next().unwrap_or(name);
         self.constructors.contains(leaf).then(|| leaf.into())
     }
 
@@ -191,7 +188,8 @@ impl Graph {
     }
 
     pub(super) fn solve(&mut self) {
-        self.publication.resolve(&mut self.incoming_store_owners, &mut self.publish_call_args);
+        self.publication
+            .resolve(&mut self.incoming_store_owners, &mut self.publish_call_args);
         while self.propagate_once() {}
         for constraint in self.constraints.clone() {
             match constraint {
@@ -357,11 +355,26 @@ impl Graph {
             }
             if let Some(owner) = self.allocation_owner.get(root) {
                 plan.escape_barriers.insert(owner.clone());
+                // 2026-12-05 (#220 R1): mirror the AST seeding — a barrier
+                // without a recorded reason is an unexplained suspend.
+                plan.reasons
+                    .entry(owner.clone())
+                    .or_insert("region-owned allocation escapes the region".into());
             }
         }
         plan.escape_barriers
             .extend(self.unsupported.iter().cloned());
+        for name in self.unsupported.iter() {
+            plan.reasons
+                .entry(name.clone())
+                .or_insert("intrinsic effects are not modelled".into());
+        }
         let publishers: BTreeSet<String> = self.incoming_store_owners.iter().cloned().collect();
+        for name in publishers.iter() {
+            plan.reasons
+                .entry(name.clone())
+                .or_insert("publishes storage into a receiver parameter".into());
+        }
         plan.publish_only = publishers
             .difference(&plan.escape_barriers)
             .cloned()

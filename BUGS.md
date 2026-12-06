@@ -151,6 +151,211 @@ value '%briev.region.frame'"). The same program builds cleanly at
 property of that arena commit's iteration-frame emission, not of any stdlib
 change. Recorded for the arena lane (repro shape: a self-tail list insert
 like `sort_ins` — `term sort_ins(xs, insert_sorted(acc, xs[i]), i + 1)`).
+## 2026-12-04 — a build-and-print loop leaked unboundedly: printing modelled as escape (issue #218, FIXED)
+
+A defn that built a `String` and printed it leaked one allocation per call. At
+30 M iterations the repro's RSS climbed monotonically instead of settling; the
+emitted body used `__briev_region_suspend` rather than
+`__briev_region_enter`/`__briev_region_leave`.
+
+### Root cause
+
+`Print#` is an intrinsic, so reclamation modelled it through
+`intrinsic_helper_effects`, which copied the intrinsic's arguments into a
+synthetic node and `copy(arguments, param)` for **every** helper in
+`intrinsic_helpers("Print#")` — `print_str`, `stdout_byte`, `int_to_str`,
+`str_to_int`, `briev_str_substr`, `rt_free`, the rest. `copy` is an alias edge,
+so the printed string became reachable from `int_to_str`'s incoming parameter
+(external storage, seeded inexact). The allocation's owner entered
+`escape_barriers`, `classify()` reported "result image or payload can be
+caller-owned", and the whole defn was emitted as a barrier.
+
+The family row serves **liveness rooting** — it must stay reachable — which
+needs call edges only. Argument escape is a different fact, and it is false
+here: `Print#` writes through `write(2)`, which borrows the buffer for the call
+and retains nothing.
+
+A second false positive sat in `Graph::syscall`: the synchronously-borrowing
+branch escaped the argument's *contents*, contradicting
+`config/memory-effects.toml` (`synchronous_borrowing`), whose whole purpose is
+to say the interface copies during the call.
+
+### Fix
+
+Both walkers (`src/analysis/reclamation/walk.rs`, `src/hir/reclamation/walk.rs`)
+changed identically, so `plan_parity` holds:
+
+1. `helper_argument_node(intrinsic, args)` returns `None` for `Print#`.
+   Generalised 2026-12-04 (#220 wave): the "is a write sink" decision is now
+   config data — `config/memory-effects.toml` `[write_sinks]`, read by
+   `Graph::is_write_sink` on both walkers; the Rust name matches are gone.
+   Add a new sink to the section, not to the walkers.
+   `record_helper_effect` keeps the call edge unconditionally and copies into
+the helper parameters only when the node exists.
+2. `Print#`'s `Constraint::EscapeContents` push is deleted. `EscapeContents`
+is not inert — `solve()` folds it into `escaped` — so it was a second
+independent escape source for the printed argument.
+3. `Graph::syscall` returns without escaping when every constant number is
+synchronously borrowing; unknown/unproved numbers stay capturing.
+
+### Evidence
+
+`tests/fixtures/load/reclamation_print_loop.bv` samples `/proc/self/statm`
+across 50 000 build-and-print iterations and exits 3 past a 128-page growth
+bound. Before the fix `@emit_row` emitted `__briev_region_suspend` and the
+fixture exited 3; after, it emits `__briev_region_enter`/`_leave` and exits 0.
+The 30 M-iteration repro holds RSS at 1780 kB across t = 1…5 s. Regression:
+`tests/reclamation_runtime.rs::printing_a_locally_built_string_stays_a_reclaimable_region`.
+
+`stdout_byte`'s lazy `Alloc#(STDOUT_CAP)` in `lib/std/cast_lanes.bv` still
+classifies as a barrier, but it is a one-time allocation and does not leak;
+that static-global cleanup is separate work.
+
+## 2026-12-04 — `Alloc#(n<=8)` in a node body lowered to a null pointer (issue #208, FIXED)
+
+The issue's repro — `let b: Int = Alloc#(1) as Int; Store#(b, 7, 1); …`
+transitively inside a node body — emitted
+
+```llvm
+%t24 = add i64 0, 0          ; the "allocation"
+%t29 = inttoptr i64 %t24 to ptr
+store i8 %t30, ptr %t29      ; write to address 0
+```
+
+so the first `Store#` segfaulted at `-O0` and corrupted the heap at `-O3`
+(`malloc(): corrupted top size`).
+
+### Root cause
+
+`analyze_alloc_strategies` carried a post-pass (added 2026-07-18, commits
+`b86a5a209`/`690304bb7`) that promoted **any** non-escaping `Alloc#` whose
+literal size expression was `<= 8` to `AllocStrategy::Inline`:
+
+```rust
+if *size_val <= 8 { result.insert(id, AllocStrategy::Inline); }
+```
+
+`Inline` was designed as "the allocation lives inline in the parent struct's
+field, and the address is the field offset". The emitter therefore wrote the
+constant `0` in place of a base pointer, on the assumption that a *later* pass
+would rewrite every access into that parent field offset. No such pass was ever
+written — `git grep` found exactly three `AllocStrategy::Inline` sites (the
+promotion, the emitter, and two `Free#`-is-a-no-op match arms), none of which
+folded an access. The strategy was therefore unsound from the day it landed;
+it stayed invisible because a literal `<=8` `Alloc#` in a node body is rare
+(helpers/defns take the Malloc path, which is why `tests/tty_smoke.rs` had
+worked around #208 by moving the decode into a `defn`).
+
+### Fix
+
+1. `src/analysis/allocation.rs` — the promotion is deleted. A non-escaping
+   small allocation now takes the same Arena/Alloca path as every other size,
+   so the handle is a real address. The `Inline` variant stays (config/Custom
+   strategies may name it) but analysis no longer selects it.
+2. `src/backend/llvm/intrinsics.rs` — the `Inline` emitter no longer writes a
+   null base pointer. If any future path selects it, it emits a real heap
+   allocation and a warning saying `Inline` has no lowering. A leak beats a
+   silent write to address zero.
+
+### Regression fixtures
+
+- `tests/tier1/alloc_small_node.bv` (+`.golden` = `7\n42\n`) pins the boundary
+  sizes 1 and 8 in a node body.
+- `small_alloc_in_node_is_arena_not_inline` (unit, `src/analysis/allocation.rs`)
+  pins the selection itself: a node-body `Alloc#(1)` must resolve to `Arena`.
+
+## 2026-12-04 — StringBuilder leaks its Malloc#'d buffer after `to_string` (issue #216 follow-up, FIXED 2026-12-04)
+
+`std/string_builder.bv` now owns a real `Malloc#`-allocated byte buffer and
+grows it geometrically (issue #216), which removes the O(n²) `buffer + s`
+accumulation. `builder_ensure` correctly `Free#`s the OLD block on growth, and
+`to_string` copies the live bytes out — but nothing releases the FINAL block.
+`to_string` is documented as leaving the builder usable, so it cannot free it.
+
+Consequence: every completed builder leaks `cap` bytes (up to ~2×n). All current
+call sites convert in terminal position (`term to_string(sb)`, or a `let s =
+to_string(sb)` after which the builder is dead), so the leak is one buffer per
+conversion — e.g. a 200 KB `json_encode_text` retains ~256 KB for the process
+lifetime. In a long-running server that is an unbounded leak.
+
+**2026-12-04 correction (severity):** under the native reclamation model
+`Malloc#` blocks are region-tracked — `Malloc#` lowers to
+`__briev_region_malloc` (verified in the emitted IR of the
+`reclamation_string_builder` load fixture), so a discarded builder's final
+block is reclaimed when the owning defn's region leaves. The process-lifetime
+shape applies to escape-barrier (suspended) callables, where a region
+allocation is untracked and the explicit `Free#` is the only release point.
+The migration below is correct in all cases and strictly better; it is not an
+RSS fix for the native non-barrier shape (the load fixture pins that shape).
+
+The pre-#216 builder accumulated with `String + String` (arena storage), so it
+did NOT leak; this is the one regression the O(n) rewrite introduced.
+
+### Fix (landed 2026-12-04)
+
+1. `into_string` (to_string + builder_free) added to `std/string_builder.bv`.
+2. All terminal conversion sites migrated: `lib/std/json.bv` (4),
+   `lib/std/string.bv` (5), `lib/std/char.bv`, `lib/compiler/token.bv`,
+   `lib/compiler/lexer.bv`, `lib/compiler/typechecker.bv`,
+   `tests/tier1/json_encode_large.bv`, `split_lines_large.bv` — the reused
+   builder in `test_stringbuilder.bv` keeps `to_string` (commented).
+3. Ratchet: `tests/fixtures/load/reclamation_string_builder.bv` (RSS-flat
+   build-and-convert loop) + `string_builder_conversions_stay_a_reclaimable_region`.
+
+Done earlier (same date): `builder_free` is added and `std/io/logging.bv`'s
+`log_line` — whose comment already CLAIMED "the builder is Malloc-backed and
+freed before return" while freeing only the copied String — now actually calls
+it.
+
+## 2026-12-04 — bare struct `let` / struct-returning match read uninitialised handles (issue #194, FIXED)
+
+Two fixtures from the #194/#190 wave (`struct_bare_let_storage`,
+`struct_fixed_array_element`, `struct_match_return`) regressed into invalid IR
+or a silent segfault. Earlier notes blamed the tier1 corpus harness; the harness
+was innocent — a stale `target/release/brievc` had hidden a real codegen defect.
+
+### Root cause
+
+A struct VALUE is stored as the boxed-word handle (an integer), but its STORAGE
+slot was declared from `llvm_type`, which answers the FFI/ABI spelling (`ptr`
+for a plain `struct`). Reading the slot back produced a `ptr` that every field
+projection then `inttoptr`'d, and LLVM rejected the cast. Three separate sites:
+
+1. The bare-let binding fallback (`emit_stmt.rs`, the `unwrap_or_else` alloca)
+   allocated the slot from `llvm_type`, and no struct image was ever created, so
+   the slot held an uninitialised handle — the first `o.x = …` wrote through a
+   garbage pointer (SIGSEGV).
+2. `collect_reassigned_lets` only recognised a plain `x = …` as a reassignment,
+   so a local mutated solely through projections (`o.x = …`, `o.a[0] = …`) was
+   never pre-declared and its bare `let o: T;` took the direct-binding path.
+3. The #190 struct-returning-match fix read a `match_arm_return_struct` flag
+   that was declared but never SET (lost in a later refactor), so a struct
+   returned through a match arm still held a handle to a dead stack frame.
+
+### Fix
+
+- `struct_bare_let_storage` / `_fixed_array_element`: the bare-let path now
+  heap-allocates the struct image (`__briev_region_malloc`) and stores the
+  cast-to-`int_bits` handle into the slot; the slot type comes from
+  `value_slot_llvm_type` (the boxed-word storage form), and the reassigned-local
+  loader reads it back at that width.
+- `collect_reassigned_lets` keeps its plain-identifier rule; a new
+  `field_mutated_inline_struct_lets` / `collect_projection_bases` pass adds
+  locals mutated only through projections, gated to INLINE STRUCT types so
+  collection/obj slots keep their aggregate ABI (this gate is what keeps
+  `collection_field_index_writes_reach_storage` valid).
+- `struct_match_return`: `emit_match` now sets `match_arm_return_struct` for a
+  struct-typed result and restores it after the arms; `struct_image_placement`
+  forces those arm literals to the heap. `emit_definition` also sets it for a
+  struct-returning defn so literals BEFORE the match are heap-placed too.
+
+### Verification
+
+- `cargo test --test daily_use_smoke tier1_corpus` — PASS (53 fixtures)
+- `cargo test --test width_literal_ratchet` — 3/3 (handles use `ctx.int_bits`)
+- `cargo test --lib collection_field_index_writes_reach_storage` — PASS
+- `bash scripts/gate.sh quick` — PASS
+- `cargo test --lib conformance_sweep_every_active_source_parses_and_checks` — PASS
 
 ## 2026-12-05 — dropped heap values were never reclaimed in a self-tail loop (issue #223, FIXED)
 
@@ -523,7 +728,6 @@ to `emit_term_value_expr` (Praetor complexity budget).
 `enterA inner [deferA]|enterB inner [deferB]`) and
 `tests/defer_tail_call.rs` (E2E build+link+run, plus an IR-order assertion that
 the defer print follows the `@inner()` call in `@outer_tail`).
-
 ## 2026-12-03 — unused `Result` binding in a nested defn released as a collection (issue #211, FIXED)
 
 An **unused `let` binding of a `Result`** returned by a `defn` that frees a
@@ -3858,15 +4062,17 @@ enclosing region (`@__briev_region_current = null`). Its
 plain untracked heap; nothing frees it, and the handle only records the new
 pointer, so the previous tracked backing is freed while the new one leaks.
 
-**Candidate directions (not implemented).** Either the caller adopts an owned
-barrier return (the `briev.owned_return`/`__briev_region_adopt` mechanism already
-used for the encoding provider), or growth is lowered without a suspending
-barrier. Both need the closed-region/owned-return design in
-`docs/plans/2026-11-03-lifetime-and-reclamation.md`; do not special-case
-`coll_resize` by name.
+**Fix (2026-12-04, #220 wave).** The #220 reclamation wave closed this in two
+parts:
+1. **R3** — the reclamation walk now accepts the 2-argument `Alloc#` form
+   (`Alloc#(need, Malloc)`), so `coll_alloc` (which calls `Alloc#(need, Malloc)`) 
+   classifies as a **transfer region** instead of `unsupported`. The new backing
+   from `coll_resize`'s `coll_alloc` call is now tracked.
+2. **R4a** — `coll_resize` frees the old backing (`Free#(old_data)`) after the
+   `Copy#`, guarded by `coll_arena_owns` (`std/cast_lanes.bv:1291-1294`). The
+   abandoned backing is no longer leaked.
 
-**Status.** OPEN 2026-11-12. Not fixed here; the provenance fix deliberately keeps
-its regression fixture within the initial capacity so the two are not conflated.
+**Status.** FIXED 2026-12-04 (#220 wave, R3 + R4a).
 
 ## 2026-11-11 — `.bv` wasm32 emission rejects the stdlib prelude (i64 vs i32)
 
