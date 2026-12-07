@@ -985,6 +985,24 @@ attributes #0 = { norecurse }
     }
 
     #[test]
+    fn an_untracked_alloc_is_not_rewritten() {
+        // 2026-12-07 (per-site allocation partitioning): an allocation site the
+        // reclamation proof marked permanently untracked carries
+        // `; briev.untracked_alloc`; the lowering leaves it plain `@malloc` and
+        // strips the marker, so it never adopts into the enclosing region.
+        let module = "declare ptr @malloc(i64)\ndefine void @keep() {\nentry:\n  %v = call ptr @malloc(i64 32) ; briev.untracked_alloc\n  ret void\n}\n";
+        let mut plan = ReclamationPlan::default();
+        plan.regions.insert("keep".into());
+        let ir = lower(module.into(), &plan, &BTreeSet::new());
+        assert!(ir.contains("%v = call ptr @malloc(i64 32)\n"), "{ir}");
+        assert!(
+            !ir.contains("call ptr @__briev_region_malloc(i64 32)"),
+            "{ir}"
+        );
+        assert!(!ir.contains("untracked_alloc"), "{ir}");
+    }
+
+    #[test]
     fn a_publisher_export_unlinks_its_parameter_at_entry() {
         // 2026-12-06 (escape partitioning): `set_request(v) { st.request = v }`
         // stores its own parameter into its receiver. The entry export unlinks

@@ -1622,6 +1622,66 @@ mod tests {
         assert!(!plan.iteration_regions.contains("alloc_at"), "{plan:?}");
     }
 
+    #[test]
+    fn a_non_alloc_escape_keeps_the_barrier() {
+        // 2026-12-07 (per-site allocation partitioning): a construction site
+        // (no `analysis_id`) reaching an escape root still bars its owner —
+        // the emitter cannot mark a construction allocation, so the owner must
+        // stay a barrier. This is the conservative half of the partition.
+        let plan = derive(
+            r#"
+            obj Inner { fd: Int; };
+            obj Mid { a: Int; inner: Inner; b: Int; };
+            defn store(m: Mid) -> Void {
+                m.inner = Inner { fd: 3 };
+            };
+        "#,
+        );
+        assert!(plan.untracked_allocations.is_empty(), "{plan:?}");
+        assert!(plan.barriers.contains("store"), "{plan:?}");
+    }
+
+    #[test]
+    fn an_escaping_alloc_site_is_untracked_not_a_barrier() {
+        // 2026-12-07 (per-site allocation partitioning): an `Alloc#` result
+        // stored into module-global storage escapes, but the site carries an
+        // `analysis_id`, so it is permanently untracked instead of barriering
+        // its owner. The owner becomes a region for everything else. The ids
+        // are stamped by analyze_alloc_strategies (as in a real compile).
+        let plan = derive_stamped(
+            r#"
+            let g: Int = 0;
+            defn f(n: Int) -> Int {
+                let p: Int = Alloc#(n) as Int;
+                Store#(p, 7, 8);
+                g = p;
+                term 0;
+            };
+        "#,
+        );
+        assert!(plan.untracked_allocations.contains(&0), "{plan:?}");
+        assert!(!plan.barriers.contains("f"), "{plan:?}");
+    }
+
+    /// 2026-12-07: like `derive`, but stamps `Alloc#` analysis ids first, the
+    /// way a real compile does (analyze_alloc_strategies runs before the
+    /// reclamation analysis).
+    fn derive_stamped(source: &str) -> ReclamationPlan {
+        let tokens = crate::lexer::tokenize(source).unwrap();
+        let mut items = crate::parser::Parser::new(tokens, source)
+            .parse_program()
+            .unwrap();
+        let _ = crate::analysis::allocation::analyze_alloc_strategies(&mut items);
+        let live = items
+            .iter()
+            .filter_map(|item| match item {
+                TopLevel::Definition(definition) => Some(definition.name.clone()),
+                _ => None,
+            })
+            .collect();
+        analyze(&items, &live, None)
+    }
+
     fn derive(source: &str) -> ReclamationPlan {
         let tokens = crate::lexer::tokenize(source).unwrap();
         let items = crate::parser::Parser::new(tokens, source)
