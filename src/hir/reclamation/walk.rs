@@ -808,7 +808,11 @@ impl Builder<'_> {
                 node
             }
             HirExprKind::Literal(HirLiteral::Bytes(_)) => self.graph.root(),
-            HirExprKind::Call { callee, args, .. } => self.call(callee, args),
+            HirExprKind::Call {
+                callee,
+                args,
+                analysis_id,
+            } => self.call(callee, args, *analysis_id),
             other => self.expression_structural(expression, other),
         }
     }
@@ -983,7 +987,7 @@ impl Builder<'_> {
                 {
                     let mut values = vec![self.expression(receiver)];
                     values.extend(args.iter().map(|argument| self.expression(argument)));
-                    self.intrinsic_or_unknown(name, &values)
+                    self.intrinsic_or_unknown(name, &values, None)
                 } else {
                     self.method_call(receiver, name, args)
                 }
@@ -1426,8 +1430,8 @@ impl Builder<'_> {
     ) -> Node {
         use crate::casting::graph::LaneKind;
         match lane {
-            LaneKind::ExtCall(name) => self.call_nodes(name, &[value]),
-            LaneKind::ExtCallDyn(name) => self.call_nodes(name, &[value]),
+            LaneKind::ExtCall(name) => self.call_nodes(name, &[value], None),
+            LaneKind::ExtCallDyn(name) => self.call_nodes(name, &[value], None),
             LaneKind::Chain(first, second) => {
                 let value = self.cast_lane(first, value, encoding_target);
                 self.cast_lane(second, value, encoding_target)
@@ -1468,7 +1472,7 @@ impl Builder<'_> {
         let mut arguments = vec![receiver.clone()];
         arguments.extend_from_slice(args);
         if let Some(target) = target {
-            return self.call(&target, &arguments);
+            return self.call(&target, &arguments, None);
         }
         let values = arguments
             .iter()
@@ -1488,18 +1492,18 @@ impl Builder<'_> {
         self.graph.unknown_value()
     }
 
-    fn call(&mut self, name: &str, arguments: &[HirExpr]) -> Node {
+    fn call(&mut self, name: &str, arguments: &[HirExpr], analysis_id: Option<usize>) -> Node {
         let args: Vec<_> = arguments.iter().map(|arg| self.expression(arg)).collect();
         if let Some(generic) = self.graph.generics.get(name).cloned() {
             return self.specialize(&generic, arguments, &args);
         }
         if let Some(target) = self.free_member_target(name, arguments) {
-            let result = self.call_nodes(&target, &args);
+            let result = self.call_nodes(&target, &args, analysis_id);
             self.record_publish_call(&target, arguments);
             self.check_export_exactness(&target, &args);
             return result;
         }
-        let result = self.call_nodes(name, &args);
+        let result = self.call_nodes(name, &args, analysis_id);
         self.record_publish_call(name, arguments);
         self.check_export_exactness(name, &args);
         result
@@ -1659,10 +1663,10 @@ impl Builder<'_> {
             build_owner(self.graph, &name);
         }
         self.record_publish_call(&name, arguments);
-        self.call_nodes(&name, args)
+        self.call_nodes(&name, args, None)
     }
 
-    fn call_nodes(&mut self, name: &str, args: &[Node]) -> Node {
+    fn call_nodes(&mut self, name: &str, args: &[Node], analysis_id: Option<usize>) -> Node {
         if let Some(variant) = self.graph.constructor_key(name) {
             let root = self.graph.allocation(self.owner);
             for arg in args {
@@ -1687,10 +1691,10 @@ impl Builder<'_> {
             build_owner(self.graph, name);
             return callable.result;
         }
-        self.intrinsic_or_unknown(name, args)
+        self.intrinsic_or_unknown(name, args, analysis_id)
     }
 
-    fn intrinsic_or_unknown(&mut self, name: &str, args: &[Node]) -> Node {
+    fn intrinsic_or_unknown(&mut self, name: &str, args: &[Node], analysis_id: Option<usize>) -> Node {
         let result = self.graph.unknown_value();
         self.intrinsic_helper_effects(name, result);
         match name {
@@ -1705,7 +1709,13 @@ impl Builder<'_> {
                         eprintln!("reclamation HIR unsupported {}", self.owner);
                     }
                 }
-                return self.graph.allocation(self.owner);
+                let node = self.graph.allocation(self.owner);
+                // 2026-12-07 (per-site allocation partitioning): mirror the
+                // AST walk — remember the site's `analysis_id`.
+                if let Some(id) = analysis_id {
+                    self.graph.allocation_site.insert(node, id);
+                }
+                return node;
             }
             "Free#" => {}
             "Load#" => {

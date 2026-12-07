@@ -45,6 +45,10 @@ pub(super) struct Graph {
     pub(super) named_memory: BTreeMap<(Node, String), NodeSet>,
     pub(super) constraints: Vec<Constraint>,
     pub(super) allocation_owner: BTreeMap<Node, String>,
+    /// 2026-12-07 (per-site allocation partitioning): mirror of the AST graph
+    /// field — the `analysis_id` stamped on an `Alloc#`/`Malloc#` call, keyed
+    /// by the allocation node.
+    pub(super) allocation_site: BTreeMap<Node, usize>,
     pub(super) callables: BTreeMap<String, Callable>,
     pub(super) globals: BTreeMap<String, Node>,
     pub(super) global_types: BTreeMap<String, Type>,
@@ -96,6 +100,7 @@ impl Default for Graph {
             named_memory: BTreeMap::new(),
             constraints: Vec::new(),
             allocation_owner: BTreeMap::new(),
+            allocation_site: BTreeMap::new(),
             callables: BTreeMap::new(),
             globals: BTreeMap::new(),
             global_types: BTreeMap::new(),
@@ -347,10 +352,19 @@ impl Graph {
             known: self.callables.keys().cloned().collect(),
             ..Default::default()
         };
+        // 2026-12-07 (per-site allocation partitioning): mirror of the AST walk
+        // — an escaping allocation with a stamped site id is permanently
+        // untracked and does not bar its owner.
+        let mut untracked: BTreeSet<Node> = BTreeSet::new();
         for root in &escaped {
             // 2026-12-06: mirror of the AST skip — a synthesized call image is
             // not storage the owner allocates.
             if self.image_nodes.contains(root) {
+                continue;
+            }
+            if let Some(id) = self.allocation_site.get(root) {
+                untracked.insert(*root);
+                plan.untracked_allocations.insert(*id);
                 continue;
             }
             if let Some(owner) = self.allocation_owner.get(root) {
@@ -382,7 +396,7 @@ impl Graph {
         plan.barriers = plan.escape_barriers.clone();
         plan.barriers.extend(publishers.iter().cloned());
         for (name, callable) in &self.callables {
-            self.classify(name, callable, &mut plan);
+            self.classify(name, callable, &untracked, &mut plan);
         }
         plan.publish_sites = self.publish_safety();
         plan.closed_regions = self.closed_regions(&plan);
@@ -477,12 +491,28 @@ impl Graph {
             .unwrap_or(false)
     }
 
+    /// 2026-12-07 (per-site allocation partitioning): mirror of the AST
+    /// `owned_allocations` — allocation nodes owned by `owners`, excluding
+    /// permanently-untracked sites.
+    fn owned_allocations(
+        &self,
+        owners: &BTreeSet<String>,
+        untracked: &BTreeSet<Node>,
+    ) -> BTreeSet<Node> {
+        self.allocation_owner
+            .iter()
+            .filter(|(root, owner)| owners.contains(*owner) && !untracked.contains(root))
+            .map(|(root, _)| *root)
+            .collect()
+    }
+
     /// Mirror of the AST `transfer_candidate`.
     fn transfer_candidate(
         &self,
         name: &str,
         callable: &Callable,
         barriers: &BTreeSet<String>,
+        untracked: &BTreeSet<Node>,
     ) -> bool {
         if !self.returns_pointer(name) {
             return false;
@@ -494,12 +524,7 @@ impl Graph {
             return false;
         }
         let owners = self.call_closure(name, barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.owned_allocations(&owners, untracked);
         if allocations.is_empty() {
             return false;
         }
@@ -525,6 +550,7 @@ impl Graph {
         name: &str,
         callable: &Callable,
         barriers: &BTreeSet<String>,
+        untracked: &BTreeSet<Node>,
     ) -> bool {
         if !self.self_tail.contains(name) {
             return false;
@@ -541,12 +567,7 @@ impl Graph {
             return false;
         }
         let owners = self.call_closure(name, barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.owned_allocations(&owners, untracked);
         if allocations.is_empty() {
             return false;
         }
@@ -561,7 +582,13 @@ impl Graph {
         self.reachable(incoming).is_disjoint(&allocations)
     }
 
-    fn classify(&self, name: &str, callable: &Callable, plan: &mut ReclamationPlan) {
+    fn classify(
+        &self,
+        name: &str,
+        callable: &Callable,
+        untracked: &BTreeSet<Node>,
+        plan: &mut ReclamationPlan,
+    ) {
         if plan.barriers.contains(name) {
             return;
         }
@@ -571,7 +598,7 @@ impl Graph {
             .any(|callee| self.call_closure(callee, &BTreeSet::new()).contains(name))
         {
             // 2026-12-05 (#223): mirror of the AST iteration-region branch.
-            if self.iteration_candidate(name, callable, &plan.barriers) {
+            if self.iteration_candidate(name, callable, &plan.barriers, untracked) {
                 plan.regions.insert(name.into());
                 plan.iteration_regions.insert(name.into());
                 return;
@@ -584,7 +611,7 @@ impl Graph {
         }
         if self.handle_returns.contains(name) {
             // 2026-12-04 (#221/#220): mirror of the AST transfer branch.
-            if self.transfer_candidate(name, callable, &plan.barriers) {
+            if self.transfer_candidate(name, callable, &plan.barriers, untracked) {
                 plan.regions.insert(name.into());
                 plan.transfer_returns.insert(name.into());
                 return;
@@ -604,12 +631,7 @@ impl Graph {
             return;
         }
         let owners = self.call_closure(name, &plan.barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.owned_allocations(&owners, untracked);
         if allocations.is_empty() {
             return;
         }

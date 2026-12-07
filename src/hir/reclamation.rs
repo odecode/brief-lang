@@ -268,6 +268,11 @@ impl Accumulator {
                 .extend(sites.iter().copied());
         }
         result.known.extend(plan.known.iter().cloned());
+        // 2026-12-07 (per-site allocation partitioning): mirror of the AST
+        // absorb — union the untracked sites across roots.
+        result
+            .untracked_allocations
+            .extend(plan.untracked_allocations.iter().copied());
         result
             .default_encoding_targets
             .extend(graph.default_encoding_targets.iter().cloned());

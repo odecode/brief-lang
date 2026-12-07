@@ -651,6 +651,12 @@ fn owned_call(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn rewrite_allocator_call(line: &str) -> String {
+    // 2026-12-07 (per-site allocation partitioning): a site the reclamation
+    // proof marked permanently untracked never adopts into a frame — leave it
+    // plain `@malloc` and strip the marker so the emitted IR stays clean.
+    if line.contains("; briev.untracked_alloc") {
+        return line.replace(" ; briev.untracked_alloc", "");
+    }
     // The encoding provider allocates outside this module. Adopt its owned
     // result at the ABI boundary, after the call and before any possible use.
     if let Some((indent, register, instruction)) = owned_call(line) {
