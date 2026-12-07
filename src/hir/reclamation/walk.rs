@@ -1694,29 +1694,29 @@ impl Builder<'_> {
         self.intrinsic_or_unknown(name, args, analysis_id)
     }
 
+    /// 2026-12-04 (#221): mirror of the AST `allocation_site` — `Alloc#`/
+    /// `Malloc#` model a fresh block; only a missing or 3+-argument form is
+    /// unmodeled. 2026-12-07 (per-site allocation partitioning): remember the
+    /// site's `analysis_id`.
+    fn allocation_site(&mut self, args: &[Node], analysis_id: Option<usize>) -> Node {
+        if args.is_empty() || args.len() > 2 {
+            self.unsupported();
+            if std::env::var_os("BRIEV_DIAG_RECLAMATION").is_some() {
+                eprintln!("reclamation HIR unsupported {}", self.owner);
+            }
+        }
+        let node = self.graph.allocation(self.owner);
+        if let Some(id) = analysis_id {
+            self.graph.allocation_site.insert(node, id);
+        }
+        node
+    }
+
     fn intrinsic_or_unknown(&mut self, name: &str, args: &[Node], analysis_id: Option<usize>) -> Node {
         let result = self.graph.unknown_value();
         self.intrinsic_helper_effects(name, result);
         match name {
-            "Alloc#" | "Malloc#" => {
-                // 2026-12-04 (#221): parity with the AST walk — the optional
-                // second argument names the allocation source and does not
-                // change the block's reclamation identity. Only a missing or
-                // 3+-argument form is unmodeled.
-                if args.is_empty() || args.len() > 2 {
-                    self.unsupported();
-                    if std::env::var_os("BRIEV_DIAG_RECLAMATION").is_some() {
-                        eprintln!("reclamation HIR unsupported {}", self.owner);
-                    }
-                }
-                let node = self.graph.allocation(self.owner);
-                // 2026-12-07 (per-site allocation partitioning): mirror the
-                // AST walk — remember the site's `analysis_id`.
-                if let Some(id) = analysis_id {
-                    self.graph.allocation_site.insert(node, id);
-                }
-                return node;
-            }
+            "Alloc#" | "Malloc#" => return self.allocation_site(args, analysis_id),
             "Free#" => {}
             "Load#" => {
                 if let Some(base) = args.first() {

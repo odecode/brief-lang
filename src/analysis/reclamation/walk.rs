@@ -1621,36 +1621,33 @@ impl Builder<'_> {
         self.intrinsic_or_unknown(name, &args, analysis_id)
     }
 
+    /// 2026-12-04 (#221): `Alloc#`/`Malloc#` allocate fresh storage. The source
+    /// argument is optional — `Alloc#(size)` and
+    /// `Alloc#(size, Malloc|Arena|Alloca|fn)` both model a fresh block. Before
+    /// this the 2-arg stdlib form (`coll_alloc`'s `Alloc#(need, Malloc)`)
+    /// tripped `args.len() != 1`, marked the helper `unsupported`, and that
+    /// propagated up every caller's closure. Only a missing or 3+-argument form
+    /// is unmodeled; the source word itself is inert for reclamation.
+    ///
+    /// 2026-12-07 (per-site allocation partitioning): remember the site's
+    /// `analysis_id` so an escaping allocation can be marked permanently
+    /// untracked instead of barriering its owner.
+    fn allocation_site(&mut self, args: &[Node], analysis_id: Option<usize>) -> Node {
+        if args.is_empty() || args.len() > 2 {
+            self.unsupported();
+        }
+        let node = self.graph.allocation(self.owner);
+        if let Some(id) = analysis_id {
+            self.graph.allocation_site.insert(node, id);
+        }
+        node
+    }
+
     fn intrinsic_or_unknown(&mut self, name: &str, args: &[Node], analysis_id: Option<usize>) -> Node {
         let result = self.graph.unknown_value();
         self.intrinsic_helper_effects(name, Some(result));
         match name {
-            "Alloc#" | "Malloc#" => {
-                // 2026-12-04 (#221): the source argument is optional —
-                // `Alloc#(size)` and `Alloc#(size, Malloc|Arena|Alloca|fn)`
-                // both allocate fresh storage (`emit_alloc` consumes the
-                // source; reclamation models the block either way). Before
-                // this the 2-arg stdlib form (`coll_alloc`'s
-                // `Alloc#(need, Malloc)`) tripped `args.len() != 1`, marked
-                // the helper `unsupported`, and that `unsupported` propagated
-                // up every caller's call closure — `coll_resize`,
-                // `coll_arena_begin`, and the whole render path were never
-                // classified (so `tui_draw` was not a region and every frame's
-                // String backing leaked). Only a missing or 3+-argument form
-                // is unmodeled; the source word itself is inert for
-                // reclamation.
-                if args.is_empty() || args.len() > 2 {
-                    self.unsupported();
-                }
-                let node = self.graph.allocation(self.owner);
-                // 2026-12-07 (per-site allocation partitioning): remember the
-                // site's `analysis_id` so an escaping allocation can be marked
-                // permanently untracked instead of barriering its owner.
-                if let Some(id) = analysis_id {
-                    self.graph.allocation_site.insert(node, id);
-                }
-                return node;
-            }
+            "Alloc#" | "Malloc#" => return self.allocation_site(args, analysis_id),
             "Free#" => {}
             "Load#" => {
                 if let Some(base) = args.first() {
