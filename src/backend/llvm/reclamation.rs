@@ -651,6 +651,12 @@ fn owned_call(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 fn rewrite_allocator_call(line: &str) -> String {
+    // 2026-12-07 (per-site allocation partitioning): a site the reclamation
+    // proof marked permanently untracked never adopts into a frame — leave it
+    // plain `@malloc` and strip the marker so the emitted IR stays clean.
+    if line.contains("; briev.untracked_alloc") {
+        return line.replace(" ; briev.untracked_alloc", "");
+    }
     // The encoding provider allocates outside this module. Adopt its owned
     // result at the ABI boundary, after the call and before any possible use.
     if let Some((indent, register, instruction)) = owned_call(line) {
@@ -976,6 +982,24 @@ attributes #0 = { norecurse }
         assert!(!rewritten.contains("memory("));
         assert!(rewritten.contains("nounwind alwaysinline"));
         assert!(rewritten.contains("\"target-cpu\"=\"x86-64\""));
+    }
+
+    #[test]
+    fn an_untracked_alloc_is_not_rewritten() {
+        // 2026-12-07 (per-site allocation partitioning): an allocation site the
+        // reclamation proof marked permanently untracked carries
+        // `; briev.untracked_alloc`; the lowering leaves it plain `@malloc` and
+        // strips the marker, so it never adopts into the enclosing region.
+        let module = "declare ptr @malloc(i64)\ndefine void @keep() {\nentry:\n  %v = call ptr @malloc(i64 32) ; briev.untracked_alloc\n  ret void\n}\n";
+        let mut plan = ReclamationPlan::default();
+        plan.regions.insert("keep".into());
+        let ir = lower(module.into(), &plan, &BTreeSet::new());
+        assert!(ir.contains("%v = call ptr @malloc(i64 32)\n"), "{ir}");
+        assert!(
+            !ir.contains("call ptr @__briev_region_malloc(i64 32)"),
+            "{ir}"
+        );
+        assert!(!ir.contains("untracked_alloc"), "{ir}");
     }
 
     #[test]

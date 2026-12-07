@@ -268,6 +268,11 @@ impl Accumulator {
                 .extend(sites.iter().copied());
         }
         result.known.extend(plan.known.iter().cloned());
+        // 2026-12-07 (per-site allocation partitioning): mirror of the AST
+        // absorb — union the untracked sites across roots.
+        result
+            .untracked_allocations
+            .extend(plan.untracked_allocations.iter().copied());
         result
             .default_encoding_targets
             .extend(graph.default_encoding_targets.iter().cloned());
@@ -553,6 +558,40 @@ mod tests {
         let expected = crate::analysis::reclamation::analyze(&items, &live, None);
         let actual = analyze(&crate::hir::lower_program(&items), &items, None);
         assert_eq!(actual, expected, "plan drift:\n{src}");
+    }
+
+    #[test]
+    fn plan_matches_ast_for_untracked_allocations() {
+        // 2026-12-07 (per-site allocation partitioning): the AST and HIR walks
+        // must mark the same `Alloc#` analysis ids as permanently untracked.
+        // The ids are stamped by analyze_alloc_strategies, which runs before
+        // HIR lowering, so both walks read them off the same call sites.
+        let src = "let g: Int = 0;\n\
+             defn f(n: Int) -> Int {\n\
+                 let p: Int = Alloc#(n) as Int;\n\
+                 Store#(p, 7, 8);\n\
+                 g = p;\n\
+                 term 0;\n\
+             };";
+        let tokens = crate::lexer::tokenize(src).expect("tokenize");
+        let mut parser = crate::parser::Parser::new(tokens, src);
+        let mut items = parser.parse_program().expect("parse");
+        let _ = crate::analysis::allocation::analyze_alloc_strategies(&mut items);
+        let live: std::collections::HashSet<String> = items
+            .iter()
+            .filter_map(|item| match item {
+                crate::ast::TopLevel::Definition(d) => Some(d.name.clone()),
+                crate::ast::TopLevel::Transaction(t) => Some(t.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let expected = crate::analysis::reclamation::analyze(&items, &live, None);
+        let actual = analyze(&crate::hir::lower_program(&items), &items, None);
+        assert_eq!(actual, expected, "plan drift:\n{src}");
+        assert!(
+            expected.untracked_allocations.contains(&0),
+            "the escaping Alloc# site is untracked: {expected:?}"
+        );
     }
 
     #[test]

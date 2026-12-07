@@ -1554,3 +1554,35 @@ Measured (codebender TUI probe, 40 turns, frozen fixture, interleaved,
 stays barred by i64 aggregate-handle stores into `%State`; closing it needs
 per-site allocation partitioning (plan:
 `docs/plans/2026-12-06-aggregate-return-escape-partition.md`).
+
+## Per-site allocation partitioning (2026-12-07, #223 residual)
+
+An allocation site whose value reaches an escape root (returned aggregate,
+incoming storage, global storage, syscall) within its owner's own root is
+**permanently untracked** instead of barriering its owner:
+
+- Both reclamation walks thread the `Alloc#`/`Malloc#` `analysis_id` (stamped
+  by `analysis::allocation::analyze_alloc_strategies`) into
+  `Graph::allocation_site`; `Graph::plan` records the escaping sites in
+  `ReclamationPlan.untracked_allocations` and skips the escape-barrier seed.
+- `Graph::owned_allocations` excludes untracked nodes from the region
+  obligations (`classify`, `transfer_candidate`, `iteration_candidate`), so an
+  owner whose escaping allocations are all untracked can be a region (or an
+  iteration region) for everything else.
+- The emitter appends `; briev.untracked_alloc` to the site's `@malloc` call
+  (`emit_alloc`/`emit_malloc` → `emit_malloc_inline`);
+  `reclamation::lower`'s `rewrite_allocator_call` leaves a marked line plain
+  `@malloc` and strips the marker, so the site never adopts into a frame.
+- An escaping allocation with no `analysis_id` (a construction site: tuple,
+  struct, list, slice, addr-of) still bars its owner — conservative, never
+  unsound. The `analysis_id` is identical in both walks, so the HIR parity gate
+  holds.
+
+Soundness: an untracked site is never linked into a frame's record list, so
+teardown never frees it (strictly weaker than the barrier it replaces, which
+already left the site untracked). The escape closure is transitive, so a frame
+never frees a value reachable from an untracked value.
+
+Measured (codebender TUI probe, 40 turns, interleaved, 2 runs): ~40.0 →
+~36.4 KB/turn; barriers 113 → 104. Plan:
+`docs/plans/2026-12-07-per-site-allocation-partitioning.md`.

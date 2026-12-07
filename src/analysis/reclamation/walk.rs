@@ -828,7 +828,7 @@ impl Builder<'_> {
                 node
             }
             Expr::Quoted(_) => self.graph.root(),
-            Expr::Call(name, args, _) => self.call(name, args),
+            Expr::Call(name, args, analysis_id) => self.call(name, args, *analysis_id),
             Expr::StructLiteral { fields, specs, .. } => {
                 let root = self.graph.allocation(self.owner);
                 for (field, value) in fields.iter().chain(specs) {
@@ -902,7 +902,7 @@ impl Builder<'_> {
                 {
                     let mut values = vec![self.expression(receiver)];
                     values.extend(args.iter().map(|argument| self.expression(argument)));
-                    self.intrinsic_or_unknown(name, &values)
+                    self.intrinsic_or_unknown(name, &values, None)
                 } else {
                     self.method_call(receiver, name, args)
                 }
@@ -1379,8 +1379,8 @@ impl Builder<'_> {
     ) -> Node {
         use crate::casting::graph::LaneKind;
         match lane {
-            LaneKind::ExtCall(name) => self.call_nodes(name, &[value]),
-            LaneKind::ExtCallDyn(name) => self.call_nodes(name, &[value]),
+            LaneKind::ExtCall(name) => self.call_nodes(name, &[value], None),
+            LaneKind::ExtCallDyn(name) => self.call_nodes(name, &[value], None),
             LaneKind::Chain(first, second) => {
                 let value = self.cast_lane(first, value, encoding_target);
                 self.cast_lane(second, value, encoding_target)
@@ -1420,7 +1420,7 @@ impl Builder<'_> {
         let mut arguments = vec![receiver.clone()];
         arguments.extend_from_slice(args);
         if let Some(target) = target {
-            return self.call(&target, &arguments);
+            return self.call(&target, &arguments, None);
         }
         let values = arguments
             .iter()
@@ -1431,18 +1431,18 @@ impl Builder<'_> {
         self.graph.unknown_value()
     }
 
-    fn call(&mut self, name: &str, arguments: &[Expr]) -> Node {
+    fn call(&mut self, name: &str, arguments: &[Expr], analysis_id: Option<usize>) -> Node {
         let args: Vec<_> = arguments.iter().map(|arg| self.expression(arg)).collect();
         if let Some(generic) = self.graph.generics.get(name).cloned() {
             return self.specialize(&generic, arguments, &args);
         }
         if let Some(target) = self.free_member_target(name, arguments) {
-            let result = self.call_nodes(&target, &args);
+            let result = self.call_nodes(&target, &args, analysis_id);
             self.record_publish_call(&target, arguments);
             self.check_export_exactness(&target, &args);
             return result;
         }
-        let result = self.call_nodes(name, &args);
+        let result = self.call_nodes(name, &args, analysis_id);
         self.record_publish_call(name, arguments);
         self.check_export_exactness(name, &args);
         result
@@ -1590,10 +1590,10 @@ impl Builder<'_> {
             build_owner(self.graph, &name);
         }
         self.record_publish_call(&name, arguments);
-        self.call_nodes(&name, args)
+        self.call_nodes(&name, args, None)
     }
 
-    fn call_nodes(&mut self, name: &str, args: &[Node]) -> Node {
+    fn call_nodes(&mut self, name: &str, args: &[Node], analysis_id: Option<usize>) -> Node {
         if let Some(variant) = self.graph.constructor_key(name) {
             let root = self.graph.allocation(self.owner);
             for arg in args {
@@ -1618,32 +1618,36 @@ impl Builder<'_> {
             build_owner(self.graph, name);
             return callable.result;
         }
-        self.intrinsic_or_unknown(name, &args)
+        self.intrinsic_or_unknown(name, &args, analysis_id)
     }
 
-    fn intrinsic_or_unknown(&mut self, name: &str, args: &[Node]) -> Node {
+    /// 2026-12-04 (#221): `Alloc#`/`Malloc#` allocate fresh storage. The source
+    /// argument is optional — `Alloc#(size)` and
+    /// `Alloc#(size, Malloc|Arena|Alloca|fn)` both model a fresh block. Before
+    /// this the 2-arg stdlib form (`coll_alloc`'s `Alloc#(need, Malloc)`)
+    /// tripped `args.len() != 1`, marked the helper `unsupported`, and that
+    /// propagated up every caller's closure. Only a missing or 3+-argument form
+    /// is unmodeled; the source word itself is inert for reclamation.
+    ///
+    /// 2026-12-07 (per-site allocation partitioning): remember the site's
+    /// `analysis_id` so an escaping allocation can be marked permanently
+    /// untracked instead of barriering its owner.
+    fn allocation_site(&mut self, args: &[Node], analysis_id: Option<usize>) -> Node {
+        if args.is_empty() || args.len() > 2 {
+            self.unsupported();
+        }
+        let node = self.graph.allocation(self.owner);
+        if let Some(id) = analysis_id {
+            self.graph.allocation_site.insert(node, id);
+        }
+        node
+    }
+
+    fn intrinsic_or_unknown(&mut self, name: &str, args: &[Node], analysis_id: Option<usize>) -> Node {
         let result = self.graph.unknown_value();
         self.intrinsic_helper_effects(name, Some(result));
         match name {
-            "Alloc#" | "Malloc#" => {
-                // 2026-12-04 (#221): the source argument is optional —
-                // `Alloc#(size)` and `Alloc#(size, Malloc|Arena|Alloca|fn)`
-                // both allocate fresh storage (`emit_alloc` consumes the
-                // source; reclamation models the block either way). Before
-                // this the 2-arg stdlib form (`coll_alloc`'s
-                // `Alloc#(need, Malloc)`) tripped `args.len() != 1`, marked
-                // the helper `unsupported`, and that `unsupported` propagated
-                // up every caller's call closure — `coll_resize`,
-                // `coll_arena_begin`, and the whole render path were never
-                // classified (so `tui_draw` was not a region and every frame's
-                // String backing leaked). Only a missing or 3+-argument form
-                // is unmodeled; the source word itself is inert for
-                // reclamation.
-                if args.is_empty() || args.len() > 2 {
-                    self.unsupported();
-                }
-                return self.graph.allocation(self.owner);
-            }
+            "Alloc#" | "Malloc#" => return self.allocation_site(args, analysis_id),
             "Free#" => {}
             "Load#" => {
                 if let Some(base) = args.first() {

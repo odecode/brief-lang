@@ -1885,6 +1885,11 @@ pub struct LlvmBackend {
     // 2026-07-18: Pre-computed strategies from analysis pass.
     // Keyed by analysis_id on Expr::Call("Alloc#", ..., Some(id)).
     pub analysis_alloc_strategies: Option<std::collections::HashMap<usize, AllocStrategy>>,
+    /// 2026-12-07 (per-site allocation partitioning): `Alloc#`/`Malloc#`
+    /// `analysis_id`s the reclamation proof marked permanently untracked. Their
+    /// emitted `@malloc` calls carry `; briev.untracked_alloc` so
+    /// `reclamation::lower` leaves them plain (never adopts into a frame).
+    pub analysis_untracked_allocations: std::collections::BTreeSet<usize>,
 
     // ── SVO List Optimization ────────────────────────────────
     // 2026-08-15 (coll plan §3.5): SVO (feature_svo) REMOVED — never enabled
@@ -2041,6 +2046,7 @@ impl LlvmBackend {
             arena_workers: Vec::new(),
             current_worker: 0,
             analysis_alloc_strategies: None,
+            analysis_untracked_allocations: std::collections::BTreeSet::new(),
             resolved_frgns: None,
             precomputed_analysis: None,
             static_returns: std::collections::HashMap::new(),
@@ -3607,6 +3613,10 @@ impl LlvmBackend {
         // Red-proven: without the reset, test_trap_frame_survives_fixpoint_round
         // fails on the missing global.
         self.trap_frame_emitted = false;
+        // 2026-12-07 (per-site allocation partitioning): the reclamation proof's
+        // untracked allocation sites drive the `; briev.untracked_alloc` marker
+        // the emitters append. Set once per round from the same analysis.
+        self.analysis_untracked_allocations = analysis.reclamation.untracked_allocations.clone();
         // 2026-11-05 (H4.2), 2026-11-12 (H5 phase A): the HIR bodies that
         // can be emitted live in a LOCAL name→body lookup (unique top-level
         // defn/txn names qualify; duplicates and unsupported nodes fall back

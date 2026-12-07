@@ -72,6 +72,16 @@ pub struct ReclamationPlan {
     /// this field with the demotion in `analyze`; publishers return to
     /// all-or-nothing barriers.
     pub publish_exports: BTreeMap<String, BTreeSet<usize>>,
+    /// 2026-12-07 (per-site allocation partitioning): `Alloc#`/`Malloc#`
+    /// `analysis_id`s whose allocation reaches an escape root (returned
+    /// aggregate, incoming storage, global storage, syscall) within its
+    /// owner's own root. The emitter marks these IR allocation calls
+    /// (`; briev.untracked_alloc`) and `reclamation::lower` leaves them plain
+    /// `malloc`, so the site never adopts into a region frame. The enclosing
+    /// owner can then be a region for everything else. Undo by dropping this
+    /// field, the marker in the emitter, and the skip in
+    /// `reclamation::lower`; the sites fall back to all-or-nothing barriers.
+    pub untracked_allocations: BTreeSet<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -120,6 +130,14 @@ struct Graph {
     named_memory: BTreeMap<(Node, String), NodeSet>,
     constraints: Vec<Constraint>,
     allocation_owner: BTreeMap<Node, String>,
+    /// 2026-12-07 (per-site allocation partitioning): the `analysis_id`
+    /// stamped on an `Alloc#`/`Malloc#` call (by
+    /// `analysis::allocation::analyze_alloc_strategies`), keyed by the
+    /// allocation node the walk created for it. Construction sites (tuple,
+    /// struct, list, slice, addr-of) have no `analysis_id` and are absent, so
+    /// an escaping construction site keeps its owner a barrier. Undo with the
+    /// `untracked_allocations` field.
+    allocation_site: BTreeMap<Node, usize>,
     callables: BTreeMap<String, Callable>,
     globals: BTreeMap<String, Node>,
     global_types: BTreeMap<String, crate::ast::Type>,
@@ -202,6 +220,7 @@ impl Default for Graph {
             named_memory: BTreeMap::new(),
             constraints: Vec::new(),
             allocation_owner: BTreeMap::new(),
+            allocation_site: BTreeMap::new(),
             callables: BTreeMap::new(),
             globals: BTreeMap::new(),
             global_types: BTreeMap::new(),
@@ -433,12 +452,25 @@ impl Graph {
             known: self.callables.keys().cloned().collect(),
             ..Default::default()
         };
+        // 2026-12-07 (per-site allocation partitioning): an escaping allocation
+        // with a stamped `Alloc#`/`Malloc#` site id is permanently untracked —
+        // the emitter marks it and it never adopts — so it does not bar its
+        // owner. An escaping allocation without a site id (a construction
+        // site) still bars its owner (conservative). `untracked` is threaded to
+        // `classify` so the owner's region obligations ignore the untracked
+        // sites.
+        let mut untracked: BTreeSet<Node> = BTreeSet::new();
         for root in &escaped {
             // 2026-12-06: a synthesized call image is a modeling artifact, not
             // storage the owner allocates. Excluding it from the escape proof
             // lets a producer whose only "escaping" allocation is its image be
             // demoted; any real allocation reaching globals still bars it.
             if self.image_nodes.contains(root) {
+                continue;
+            }
+            if let Some(id) = self.allocation_site.get(root) {
+                untracked.insert(*root);
+                plan.untracked_allocations.insert(*id);
                 continue;
             }
             if let Some(owner) = self.allocation_owner.get(root) {
@@ -474,7 +506,7 @@ impl Graph {
         plan.barriers = plan.escape_barriers.clone();
         plan.barriers.extend(publishers.iter().cloned());
         for (name, callable) in &self.callables {
-            self.classify(name, callable, &mut plan);
+            self.classify(name, callable, &untracked, &mut plan);
         }
         plan.publish_sites = self.publish_safety();
         plan.closed_regions = self.closed_regions(&plan);
@@ -528,6 +560,22 @@ impl Graph {
             .unwrap_or(false)
     }
 
+    /// 2026-12-07 (per-site allocation partitioning): the allocation nodes
+    /// owned by any callable in `owners`, excluding permanently-untracked
+    /// sites (which never adopt into a frame, so they impose no region
+    /// obligation).
+    fn owned_allocations(
+        &self,
+        owners: &BTreeSet<String>,
+        untracked: &BTreeSet<Node>,
+    ) -> BTreeSet<Node> {
+        self.allocation_owner
+            .iter()
+            .filter(|(root, owner)| owners.contains(*owner) && !untracked.contains(root))
+            .map(|(root, _)| *root)
+            .collect()
+    }
+
     /// 2026-12-04 (#221/#220): a fresh owned pointer result may be transferred
     /// to the caller instead of refusing the region. The region frees its
     /// internal allocations; the backend unlinks the returned pointer from the
@@ -540,6 +588,7 @@ impl Graph {
         name: &str,
         callable: &Callable,
         barriers: &BTreeSet<String>,
+        untracked: &BTreeSet<Node>,
     ) -> bool {
         if !self.returns_pointer(name) {
             return false;
@@ -551,12 +600,7 @@ impl Graph {
             return false;
         }
         let owners = self.call_closure(name, barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.owned_allocations(&owners, untracked);
         if allocations.is_empty() {
             return false;
         }
@@ -590,6 +634,7 @@ impl Graph {
         name: &str,
         callable: &Callable,
         barriers: &BTreeSet<String>,
+        untracked: &BTreeSet<Node>,
     ) -> bool {
         if !self.self_tail.contains(name) {
             return false;
@@ -606,12 +651,7 @@ impl Graph {
             return false;
         }
         let owners = self.call_closure(name, barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.owned_allocations(&owners, untracked);
         if allocations.is_empty() {
             return false;
         }
@@ -634,9 +674,10 @@ impl Graph {
         &self,
         name: &str,
         callable: &Callable,
+        untracked: &BTreeSet<Node>,
         plan: &mut ReclamationPlan,
     ) -> bool {
-        if !self.iteration_candidate(name, callable, &plan.barriers) {
+        if !self.iteration_candidate(name, callable, &plan.barriers, untracked) {
             return false;
         }
         plan.regions.insert(name.into());
@@ -644,7 +685,13 @@ impl Graph {
         true
     }
 
-    fn classify(&self, name: &str, callable: &Callable, plan: &mut ReclamationPlan) {
+    fn classify(
+        &self,
+        name: &str,
+        callable: &Callable,
+        untracked: &BTreeSet<Node>,
+        plan: &mut ReclamationPlan,
+    ) {
         if plan.barriers.contains(name) {
             return;
         }
@@ -658,7 +705,7 @@ impl Graph {
             // frame at the backedge. Grant the recursive callable a region so
             // its per-iteration transients are reclaimed each iteration
             // instead of accumulating to process exit.
-            if self.classify_iteration(name, callable, plan) {
+            if self.classify_iteration(name, callable, untracked, plan) {
                 return;
             }
             // 2026-11-04: an added return epilogue would block LLVM tail-call
@@ -676,7 +723,7 @@ impl Graph {
             // transferable — the region owns its internals and the backend
             // hands the result to the caller. Only a proven producer qualifies;
             // everything else keeps the conservative refusal.
-            if self.transfer_candidate(name, callable, &plan.barriers) {
+            if self.transfer_candidate(name, callable, &plan.barriers, untracked) {
                 plan.regions.insert(name.into());
                 plan.transfer_returns.insert(name.into());
                 return;
@@ -696,12 +743,7 @@ impl Graph {
             return;
         }
         let owners = self.call_closure(name, &plan.barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.owned_allocations(&owners, untracked);
         if allocations.is_empty() {
             return;
         }
@@ -1097,6 +1139,12 @@ impl Accumulator {
                 .extend(sites.iter().copied());
         }
         result.known.extend(plan.known.iter().cloned());
+        // 2026-12-07 (per-site allocation partitioning): union the untracked
+        // sites across roots. A site escaping in ANY root is permanently
+        // untracked — untracking more is always safe (it leaks, never dangles).
+        result
+            .untracked_allocations
+            .extend(plan.untracked_allocations.iter().copied());
         result
             .default_encoding_targets
             .extend(graph.default_encoding_targets.iter().cloned());
@@ -1572,6 +1620,66 @@ mod tests {
         "#,
         );
         assert!(!plan.iteration_regions.contains("alloc_at"), "{plan:?}");
+    }
+
+    #[test]
+    fn a_non_alloc_escape_keeps_the_barrier() {
+        // 2026-12-07 (per-site allocation partitioning): a construction site
+        // (no `analysis_id`) reaching an escape root still bars its owner —
+        // the emitter cannot mark a construction allocation, so the owner must
+        // stay a barrier. This is the conservative half of the partition.
+        let plan = derive(
+            r#"
+            obj Inner { fd: Int; };
+            obj Mid { a: Int; inner: Inner; b: Int; };
+            defn store(m: Mid) -> Void {
+                m.inner = Inner { fd: 3 };
+            };
+        "#,
+        );
+        assert!(plan.untracked_allocations.is_empty(), "{plan:?}");
+        assert!(plan.barriers.contains("store"), "{plan:?}");
+    }
+
+    #[test]
+    fn an_escaping_alloc_site_is_untracked_not_a_barrier() {
+        // 2026-12-07 (per-site allocation partitioning): an `Alloc#` result
+        // stored into module-global storage escapes, but the site carries an
+        // `analysis_id`, so it is permanently untracked instead of barriering
+        // its owner. The owner becomes a region for everything else. The ids
+        // are stamped by analyze_alloc_strategies (as in a real compile).
+        let plan = derive_stamped(
+            r#"
+            let g: Int = 0;
+            defn f(n: Int) -> Int {
+                let p: Int = Alloc#(n) as Int;
+                Store#(p, 7, 8);
+                g = p;
+                term 0;
+            };
+        "#,
+        );
+        assert!(plan.untracked_allocations.contains(&0), "{plan:?}");
+        assert!(!plan.barriers.contains("f"), "{plan:?}");
+    }
+
+    /// 2026-12-07: like `derive`, but stamps `Alloc#` analysis ids first, the
+    /// way a real compile does (analyze_alloc_strategies runs before the
+    /// reclamation analysis).
+    fn derive_stamped(source: &str) -> ReclamationPlan {
+        let tokens = crate::lexer::tokenize(source).unwrap();
+        let mut items = crate::parser::Parser::new(tokens, source)
+            .parse_program()
+            .unwrap();
+        let _ = crate::analysis::allocation::analyze_alloc_strategies(&mut items);
+        let live = items
+            .iter()
+            .filter_map(|item| match item {
+                TopLevel::Definition(definition) => Some(definition.name.clone()),
+                _ => None,
+            })
+            .collect();
+        analyze(&items, &live, None)
     }
 
     fn derive(source: &str) -> ReclamationPlan {
