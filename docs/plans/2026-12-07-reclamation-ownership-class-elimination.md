@@ -13,7 +13,8 @@ downstream odecode/codebender#65 (TUI per-turn leak).
 ## 1. The observation
 
 The codebender TUI per-turn leak has been driven from ~2.7 MB/turn to ~40 KB/turn
-through a sequence of independent-looking fixes (#218, #221/#222, #223, #224, and
+(≈36 KB/turn after the 2026-12-07 per-site pass) through a sequence of
+independent-looking fixes (#218, #221/#222, #223, #224, and
 aggregate-return escape partitioning). Each one removed a distinct site from the
 emitted IR's barrier set (183 → 112 → ~104 functions).
 
@@ -59,6 +60,26 @@ work (per-site allocation partitioning) moves the granularity from function →
 allocation site, which is progress, but it still leaves an "escaping ⇒
 untracked" bucket that relies on a *real owner elsewhere* to free the value; if
 that owner is never discharged, the class recurs.
+
+### Concrete evidence — the 2026-12-07 per-site pass
+
+A first-class per-site allocation-partitioning pass landed on the codebender
+fork (compiler `codebender` @ `49d7050a0`): it threads the `Alloc#`/`Malloc#`
+`analysis_id` into the graph, records escaping sites in
+`ReclamationPlan.untracked_allocations`, and emits `; briev.untracked_alloc` so
+those sites stay plain `malloc` while the enclosing region owns the rest.
+Measured (interleaved, 2×40 turns): **40.0 → 36.4 KB/turn**, barriers
+**113 → 104**.
+
+It did **not** close the turn path, and the reason is exactly the class: the
+turn path's escaping allocations are **returned aggregates** (`TurnStep`, a
+`StreamCall` copy) and **publisher/incoming stores** — **construction sites with
+no `analysis_id`**, so the partition cannot mark them and the
+`handle_returns`/`publish_uncovered` refusals stand. A site the decision
+procedure cannot *name* falls back to a barrier (no owner) — the concrete form
+of "unproven ⇒ untracked". This is the strongest argument for direction 4.2
+(a closed, gated untracked set — no allocation may be unclassifiable) and 4.3
+(a site identity covering *all* allocation forms, including construction).
 
 ## 4. Directions that could close the class
 
@@ -125,10 +146,15 @@ the *ownership model*, not a patch over a missing proof.
 
 ## 7. Relationship to in-flight work
 
-Per-site allocation partitioning (in flight on the codebender fork) is a step of
-direction 4.3. The pieces that would turn it from "one more patch" into class
-closure are: the **interprocedural fixpoint** (4.3), the **fallback change**
-(4.1), and/or the **enforcement** of a closed untracked set (4.2).
+Per-site allocation partitioning **landed** on the codebender fork (compiler
+`codebender` @ `49d7050a0`, `docs/plans/2026-12-07-per-site-allocation-partitioning.md`)
+as a step of direction 4.3, and closed ~9% (40.0 → 36.4 KB/turn). It stopped at
+the **construction-site identity gap** (§3.1): returned aggregates and
+publisher/incoming stores carry no `analysis_id`, so they cannot be partitioned.
+The pieces that would turn this from "one more patch" into class closure are:
+**a site identity for construction sites** (4.3), the **interprocedural
+fixpoint** (4.3), the **fallback change** (4.1), and/or the **enforcement** of a
+closed untracked set (4.2).
 
 ## 8. Links
 
