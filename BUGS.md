@@ -1,3 +1,68 @@
+## 2026-12-07 — per-site allocation partitioning: escaping allocation sites are permanently untracked (issue #223 residual, PARTIAL)
+
+The codebender TUI still grew ~40 KB/turn on this machine's frozen fixture
+after #223. The residual is transient storage allocated under escape barriers:
+a callable that owns *any* allocation reachable from an escape root (returned
+aggregate, incoming storage, global storage, syscall) is emitted as an
+all-or-nothing **barrier**, so everything below it — including callees'
+transfer-region results re-homed into a null parent — is plain `malloc` with no
+owner and is never freed.
+
+### Fix
+
+**Per-site allocation partitioning.** For each allocation site the reclamation
+walks compute its reachability to escape roots within its owner's own root
+(the existing `escaped` closure). An escaping `Alloc#`/`Malloc#` site carries
+an `analysis_id` (stamped by `analyze_alloc_strategies`), so it is recorded in
+`ReclamationPlan.untracked_allocations` instead of barriering its owner:
+
+- both walks (`src/analysis/reclamation/walk.rs`,
+  `src/hir/reclamation/walk.rs`) thread the `analysis_id` into
+  `Graph::allocation_site`;
+- `Graph::plan` marks an escaping site untracked and skips the escape-barrier
+  seed; `owned_allocations` excludes untracked nodes from the region
+  obligations (`classify`/`transfer_candidate`/`iteration_candidate`);
+- the emitter (`emit_alloc`/`emit_malloc` via `emit_malloc_inline`) appends
+  `; briev.untracked_alloc` to the `@malloc` call for a marked site;
+- `reclamation::lower`'s `rewrite_allocator_call` leaves a marked line plain
+  `@malloc` (never `@__briev_region_malloc`) and strips the marker.
+
+An escaping allocation with **no** `analysis_id` (a construction site: tuple,
+struct, list, slice, addr-of) still bars its owner — conservative, never
+unsound. Sites are keyed by the same `analysis_id` in both walks, so the HIR
+parity gate holds.
+
+Soundness: an untracked site is never linked into a frame's record list, so
+teardown never frees it — strictly weaker than today's barrier behavior
+(already untracked). The escape closure is transitive, so a frame never frees a
+value reachable from an untracked value.
+
+### Evidence
+
+Scripted TUI probe (`mem_tui.py`, 40 turns, frozen fixture, interleaved):
+
+| build | idle | after 40 turns | delta/turn | emitted-IR barriers |
+|---|---:|---:|---:|---:|
+| pin `f93e0cd10` | 2656/2520 KB | 4256/4120 KB | **~40.0 KB** | **113** |
+| this fix | 2612/2584 KB | 4068/4040 KB | **~36.4 KB** | **104** |
+
+Valgrind on the scripted TUI: no invalid frees/reads; the `coll_resize` (list
+growth) per-turn site is gone and `coll_resize` drops 17,920 → 5,376 (8 turns).
+`gate.sh quick` + the conformance sweep + 115 reclamation tests pass.
+
+### Remaining (issue #223)
+
+The turn path (`stream_step`, `turn_next`, `read_step`, `delta_step`, …) is
+still barred: its escaping allocations are **returned aggregates** (`TurnStep`,
+the `StreamCall` copy) and **publisher/incoming stores** — construction sites
+with no `analysis_id`, so the per-site partition cannot mark them, and the
+`handle_returns`/`publish_uncovered` refusals stand. Closing it needs a
+parity-safe site identity for construction sites (or an owner-level
+partitioned-region lowering that untracks a returned aggregate's construction
+closure). The dominant per-turn residual sites remain
+`builder_string`/`briev_str_substr`/`char_to_str` transfer results and
+`append_str` (StringBuilder buffer) growth.
+
 ## 2026-12-06 — the codebender TUI residual: publishers suspended their call subtree, implicit-receiver members were unclassified (issue #223, PARTIALLY FIXED)
 
 After #221/#222/#223 the codebender TUI still grew ~190 KB/turn on this
