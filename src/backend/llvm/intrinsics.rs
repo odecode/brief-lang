@@ -33,7 +33,7 @@ pub fn emit_intrinsic_call(
 ) -> BTypedRegister {
     // Special-case intrinsics that don't fit the template pattern
     match name {
-        "Malloc#" => return emit_malloc(backend, out, v, args, indent, analysis_id),
+        "Malloc#" => return emit_malloc(backend, out, v, args, indent),
         // 2026-08-12 (Iterable protocol): the UTF8 CHAR count of a String —
         // the scan (a computed property, so an intrinsic; `::Length` is the
         // stored byte count).
@@ -950,7 +950,6 @@ fn emit_malloc(
     v: &str,
     args: &[Expr],
     indent: &str,
-    analysis_id: Option<usize>,
 ) -> BTypedRegister {
     let size = emit_arg(backend, out, &args[0], indent);
     // 2026-11-04: Malloc# exposes a target-width Ptr<Int>. Keep the address
@@ -978,7 +977,9 @@ fn emit_malloc(
             .fat_ptrs
             .insert(v.to_string(), (v.to_string(), "0".to_string(), size));
     } else {
-        emit_malloc_inline(backend, out, v, &size, indent, analysis_id);
+        // 2026-12-07: `Malloc#` is not stamped by analyze_alloc_strategies, so
+        // it has no per-site id and is never marked untracked.
+        emit_malloc_inline(backend, out, v, (size.as_str(), None), indent);
     }
     BTypedRegister {
         name: v.to_string(),
@@ -1138,7 +1139,7 @@ fn emit_alloc(
                     AllocStrategy::Malloc => {
                         // TEMP: 2026-07-18: Conservative — always Malloc for now.
                         // Full escape analysis will assign Arena/Alloca when safe.
-                        emit_malloc_inline(backend, out, v, &size, indent, analysis_id)
+                        emit_malloc_inline(backend, out, v, (size.as_str(), analysis_id), indent)
                     }
                     AllocStrategy::Arena if !backend.fun.stateless_body => {
                         let result = backend.emit_arena_alloc(out, indent, &size);
@@ -1158,7 +1159,7 @@ fn emit_alloc(
                     // bookkeep Malloc so Free# dispatches @free (an Arena
                     // bookkeeping here would leak: arena results are never
                     // explicitly freed).
-                    AllocStrategy::Arena => emit_malloc_inline(backend, out, v, &size, indent, analysis_id),
+                    AllocStrategy::Arena => emit_malloc_inline(backend, out, v, (size.as_str(), analysis_id), indent),
                     AllocStrategy::Alloca => {
                         let a = format!("%alloc_{}", backend.fun.txn_counter);
                         backend.fun.txn_counter += 1;
@@ -1190,7 +1191,7 @@ fn emit_alloc(
                              allocation; no source change is required.",
                             v
                         ));
-                        return emit_malloc_inline(backend, out, v, &size, indent, analysis_id);
+                        return emit_malloc_inline(backend, out, v, (size.as_str(), analysis_id), indent);
                     }
                     // 2026-07-18: RingBuffer — circular buffer with wrap-around.
                     AllocStrategy::RingBuffer => {
@@ -1202,7 +1203,7 @@ fn emit_alloc(
                             .fun
                             .alloc_strategies
                             .insert(v.to_string(), strategy.clone());
-                        emit_malloc_inline(backend, out, v, &size, indent, analysis_id)
+                        emit_malloc_inline(backend, out, v, (size.as_str(), analysis_id), indent)
                     }
                 };
             }
@@ -1253,7 +1254,7 @@ fn emit_alloc(
         return emit_dynamic_alloc(backend, out, v, &size, indent);
     }
     // Strategy 3: Default → @malloc. No stamped site id here, so no marker.
-    emit_malloc_inline(backend, out, v, &size, indent, None)
+    emit_malloc_inline(backend, out, v, (size.as_str(), None), indent)
 }
 
 // 2026-07-18: Handle explicit strategy override for Alloc#.
@@ -1284,10 +1285,10 @@ fn emit_alloc_with_strategy(
                 // unavailable, so honor the intent (heap, not stack) with
                 // malloc and bookkeep Malloc for Free# (see emit_alloc).
                 "Arena" => {
-                    emit_malloc_inline(backend, out, v, size, indent, None);
+                    emit_malloc_inline(backend, out, v, (size, None), indent);
                 }
                 "Malloc" => {
-                    emit_malloc_inline(backend, out, v, size, indent, None);
+                    emit_malloc_inline(backend, out, v, (size, None), indent);
                 }
                 "Alloca" => {
                     writeln!(out, "{}{} = alloca i8, i64 {}", indent, v, size).ok();
@@ -1324,7 +1325,7 @@ fn emit_alloc_with_strategy(
                     strategy_name
                 );
                 backend.warnings.push(msg);
-                emit_malloc_inline(backend, out, v, size, indent, None);
+                emit_malloc_inline(backend, out, v, (size, None), indent);
             }
         }
         _ => {
@@ -1459,10 +1460,13 @@ fn emit_malloc_inline(
     backend: &mut LlvmBackend,
     out: &mut String,
     v: &str,
-    size: &str,
+    site: (&str, Option<usize>),
     indent: &str,
-    analysis_id: Option<usize>,
 ) -> BTypedRegister {
+    // 2026-12-07: `site` bundles the allocation's byte size with its optional
+    // `analysis_id` (the reclamation proof's per-site key) so the emitter stays
+    // within the project's parameter budget.
+    let (size, analysis_id) = site;
     let name = v.trim_start_matches('%');
     let size64 = widen_to_i64(backend, out, size, indent);
     let ity = backend.ptr_int_ty();
