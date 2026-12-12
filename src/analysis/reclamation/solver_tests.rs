@@ -132,7 +132,7 @@ fn cyclic_memory_constraints_match_elementwise_fixed_point() {
         let fixed = TreeFacts::capture(&graph);
         let constraints = graph.constraints.clone();
         let mut fresh = vec![None; constraints.len()];
-        assert!(!graph.propagate_once(&constraints, &mut fresh));
+        assert!(!graph.propagate_once(&constraints, &mut fresh, &mut 0));
         assert_eq!(TreeFacts::capture(&graph), fixed);
     }
 }

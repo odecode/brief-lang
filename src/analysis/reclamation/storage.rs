@@ -38,6 +38,7 @@ pub(crate) struct RootMemory<S> {
     pub(super) raw: S,
     pub(super) fields: BTreeMap<String, S>,
     all: S,
+    pub(crate) modified: u64,
 }
 
 impl<S: Facts> RootMemory<S> {
@@ -65,9 +66,18 @@ pub(crate) fn seed_external<S: Facts>(memory: &mut [RootMemory<S>], root: Node) 
 }
 
 pub(crate) fn contents<S: Facts>(points: &S, memory: &[RootMemory<S>], field: Option<&str>) -> S {
+    contents_since(points, memory, field, None)
+}
+
+// Earlier facts already reached the destination. A read may skip an older
+// slot only while both its source and destination alias sets are unchanged.
+pub(crate) fn contents_since<S: Facts>(
+    points: &S, memory: &[RootMemory<S>], field: Option<&str>, after: Option<u64>,
+) -> S {
     let mut refs = S::empty();
     for root in points.iter() {
         let slot = &memory[root];
+        if after.is_some_and(|epoch| slot.modified <= epoch) { continue; }
         if let Some(field) = field {
             refs.union_with(&slot.raw);
             if let Some(values) = slot.fields.get(field) {
@@ -81,11 +91,16 @@ pub(crate) fn contents<S: Facts>(points: &S, memory: &[RootMemory<S>], field: Op
 }
 
 pub(crate) fn store<S: Facts>(points: &S, memory: &mut [RootMemory<S>], refs: &S) -> bool {
+    store_at(points, memory, refs, 0)
+}
+
+pub(crate) fn store_at<S: Facts>(points: &S, memory: &mut [RootMemory<S>], refs: &S, epoch: u64) -> bool {
     let mut changed = false;
     for root in points.iter() {
         let slot = &mut memory[root];
         if slot.raw.union_with(refs) {
             slot.all.union_with(refs);
+            slot.modified = epoch;
             changed = true;
         }
     }

@@ -128,38 +128,24 @@ pub(crate) enum Constraint {
     FieldStore(Node, String, Node),
 }
 
-// During a solve the points, constants and each memory slot only grow.
-// Count precisely the inputs a transfer reads; unchanged counts therefore
-// prove the transfer would add nothing on this sweep. Reads include the
-// contents of every alias, even when the base's own points have not changed.
+// Facts grow monotonically during a solve. An unchanged cardinality therefore
+// identifies the same set. Memory reads also depend on writes through aliases.
 impl Constraint {
     pub(crate) fn inputs(
-        &self,
-        points: &[NodeSet],
-        constants: &[BTreeSet<i64>],
-        inexact: &BTreeSet<Node>,
-        memory: &[storage::RootMemory<NodeSet>],
-    ) -> Option<(usize, usize, u128)> {
-        let (source, field, destinations) = match *self {
-            Self::Copy(source, _) => return Some((
-                points[source].len(), constants[source].len(), inexact.contains(&source) as u128,
-            )),
+        &self, points: &[NodeSet], constants: &[BTreeSet<i64>], inexact: &BTreeSet<Node>,
+        memory_epoch: u64,
+    ) -> Option<(usize, usize, u64)> {
+        match *self {
+            Self::Copy(source, _) => Some((points[source].len(), constants[source].len(),
+                inexact.contains(&source) as u64)),
             Self::Store(base, value) | Self::FieldStore(base, _, value) =>
-                return Some((points[base].len(), points[value].len(), 0)),
-            Self::Load(base, _) => (base, None, 0),
-            Self::FieldLoad(base, ref field, _) => (base, Some(field), 0),
-            Self::CopyMemory(source, target) => (source, None, points[target].len()),
-            _ => return None,
-        };
-        let facts = points[source].iter().map(|root| {
-            let slot = &memory[root];
-            match field {
-                None => slot.contents().len() as u128,
-                Some(name) => slot.raw.len() as u128
-                    + slot.fields.get(name).map_or(0, |set| set.len()) as u128,
-            }
-        }).sum();
-        Some((points[source].len(), destinations, facts))
+                Some((points[base].len(), points[value].len(), 0)),
+            Self::Load(base, _) | Self::FieldLoad(base, _, _) =>
+                Some((points[base].len(), 0, memory_epoch)),
+            Self::CopyMemory(source, target) =>
+                Some((points[source].len(), points[target].len(), memory_epoch)),
+            _ => None,
+        }
     }
 }
 
@@ -384,7 +370,8 @@ impl Graph {
             .resolve(&mut self.incoming_store_owners, &mut self.publish_call_args);
         let constraints = std::mem::take(&mut self.constraints);
         let mut previous = vec![None; constraints.len()];
-        while self.propagate_once(&constraints, &mut previous) {}
+        let mut epoch = 0;
+        while self.propagate_once(&constraints, &mut previous, &mut epoch) {}
         for constraint in &constraints {
             match constraint {
                 Constraint::Syscall(number, args) => {
@@ -403,21 +390,31 @@ impl Graph {
     fn propagate_once(
         &mut self,
         constraints: &[Constraint],
-        previous: &mut [Option<(usize, usize, u128)>],
+        previous: &mut [Option<(usize, usize, u64)>],
+        epoch: &mut u64,
     ) -> bool {
         let mut changed = false;
         for (constraint, last) in constraints.iter().zip(previous) {
-            let inputs = constraint.inputs(&self.points, &self.constants, &self.inexact_constants, &self.memory);
+            let inputs = constraint.inputs(&self.points, &self.constants, &self.inexact_constants, *epoch);
             if inputs.is_some() && inputs == *last {
                 continue;
             }
+            let after = match (*last, inputs) {
+                (Some((a, b, stamp)), Some((x, y, _))) if a == x && b == y => Some(stamp),
+                _ => None,
+            };
             *last = inputs;
-            changed |= self.apply(constraint);
+            if self.apply(constraint, after, *epoch + 1) {
+                changed = true;
+                if matches!(constraint, Constraint::Store(..) | Constraint::FieldStore(..) | Constraint::CopyMemory(..)) {
+                    *epoch += 1;
+                }
+            }
         }
         changed
     }
 
-    fn apply(&mut self, constraint: &Constraint) -> bool {
+    fn apply(&mut self, constraint: &Constraint, after: Option<u64>, next_epoch: u64) -> bool {
         match *constraint {
             Constraint::Bitwise(operator, left, right, result) => {
                 self.bitwise_facts(operator, left, right, result)
@@ -432,23 +429,29 @@ impl Graph {
                     | inexact
             }
             Constraint::Load(base, result) => {
-                let refs = self.load_contents(base);
+                let mut refs = storage::contents_since(&self.points[base], &self.memory, None, after);
+                refs.subtract(&self.container_storage);
                 self.points[result].union_with(&refs) | self.inexact_constants.insert(result)
             }
-            Constraint::Store(base, value) => self.store(base, self.points[value].clone()),
+            Constraint::Store(base, value) => storage::store_at(&self.points[base], &mut self.memory, &self.points[value], next_epoch),
             Constraint::CopyMemory(source, target) => {
-                self.store(target, self.contents(source, None))
+                { let refs = storage::contents_since(&self.points[source], &self.memory, None, after);
+                storage::store_at(&self.points[target], &mut self.memory, &refs, next_epoch) }
             }
             Constraint::Syscall(..) => false,
             Constraint::EscapeContents(_) => false,
             Constraint::FieldLoad(base, ref field, target) => {
-                let refs = self.contents(base, Some(field));
+                let refs = storage::contents_since(&self.points[base], &self.memory, Some(field), after);
                 self.points[target].union_with(&refs) | self.inexact_constants.insert(target)
             }
             Constraint::FieldStore(base, ref field, value) => {
                 let mut changed = false;
                 for root in self.points[base].iter() {
-                    changed |= self.memory[root].store_field(field, &self.points[value]);
+                    let slot = &mut self.memory[root];
+                    if slot.store_field(field, &self.points[value]) {
+                        slot.modified = next_epoch;
+                        changed = true;
+                    }
                 }
                 changed
             }
@@ -457,21 +460,6 @@ impl Graph {
 
     fn contents(&self, base: Node, field: Option<&str>) -> NodeSet {
         storage::contents(&self.points[base], &self.memory, field)
-    }
-
-    /// 2026-11-12: a load reads the *values* stored in the container, never the
-    /// container's own backing storage. Storage proxies stay reachable through
-    /// `root_contents` (so an escaping container keeps its storage alive) but
-    /// must not become the provenance of an element read, or a plain scalar
-    /// element would appear to alias its container and force an escape barrier.
-    fn load_contents(&self, base: Node) -> NodeSet {
-        let mut refs = self.contents(base, None);
-        refs.subtract(&self.container_storage);
-        refs
-    }
-
-    fn store(&mut self, base: Node, refs: NodeSet) -> bool {
-        storage::store(&self.points[base], &mut self.memory, &refs)
     }
 
     fn syscall(&mut self, number: Node, args: &[Node]) -> bool {

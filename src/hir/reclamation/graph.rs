@@ -46,6 +46,7 @@ pub(super) struct Graph {
     pub(super) container_storage: NodeSet,
     pub(super) constraints: Vec<Constraint>,
     pub(super) allocation_owner: BTreeMap<Node, String>,
+    owner_allocations: BTreeMap<String, Vec<Node>>,
     pub(super) callables: BTreeMap<String, Callable>,
     pub(super) globals: BTreeMap<String, Node>,
     pub(super) global_types: BTreeMap<String, Type>,
@@ -97,6 +98,7 @@ impl Default for Graph {
             container_storage: NodeSet::new(),
             constraints: Vec::new(),
             allocation_owner: BTreeMap::new(),
+            owner_allocations: BTreeMap::new(),
             callables: BTreeMap::new(),
             globals: BTreeMap::new(),
             global_types: BTreeMap::new(),
@@ -164,7 +166,17 @@ impl Graph {
     pub(super) fn allocation(&mut self, owner: &str) -> Node {
         let root = self.root();
         self.allocation_owner.insert(root, owner.into());
+        self.owner_allocations.entry(owner.into()).or_default().push(root);
         root
+    }
+
+    fn allocations_in(&self, owners: &BTreeSet<String>) -> BTreeSet<Node> {
+        owners
+            .iter()
+            .filter_map(|owner| self.owner_allocations.get(owner))
+            .flatten()
+            .copied()
+            .collect()
     }
 
     pub(super) fn copy(&mut self, source: Node, target: Node) {
@@ -193,7 +205,8 @@ impl Graph {
             .resolve(&mut self.incoming_store_owners, &mut self.publish_call_args);
         let constraints = std::mem::take(&mut self.constraints);
         let mut previous = vec![None; constraints.len()];
-        while self.propagate_once(&constraints, &mut previous) {}
+        let mut epoch = 0;
+        while self.propagate_once(&constraints, &mut previous, &mut epoch) {}
         for constraint in &constraints {
             match constraint {
                 Constraint::Syscall(number, args) => {
@@ -209,20 +222,29 @@ impl Graph {
         self.constraints = constraints;
     }
 
-    fn propagate_once(&mut self, constraints: &[Constraint], previous: &mut [Option<(usize, usize, u128)>]) -> bool {
+    fn propagate_once(&mut self, constraints: &[Constraint], previous: &mut [Option<(usize, usize, u64)>], epoch: &mut u64) -> bool {
         let mut changed = false;
         for (constraint, last) in constraints.iter().zip(previous) {
-            let inputs = constraint.inputs(&self.points, &self.constants, &self.inexact_constants, &self.memory);
+            let inputs = constraint.inputs(&self.points, &self.constants, &self.inexact_constants, *epoch);
             if inputs.is_some() && inputs == *last {
                 continue;
             }
+            let after = match (*last, inputs) {
+                (Some((a, b, stamp)), Some((x, y, _))) if a == x && b == y => Some(stamp),
+                _ => None,
+            };
             *last = inputs;
-            changed |= self.apply(constraint);
+            if self.apply(constraint, after, *epoch + 1) {
+                changed = true;
+                if matches!(constraint, Constraint::Store(..) | Constraint::FieldStore(..) | Constraint::CopyMemory(..)) {
+                    *epoch += 1;
+                }
+            }
         }
         changed
     }
 
-    fn apply(&mut self, constraint: &Constraint) -> bool {
+    fn apply(&mut self, constraint: &Constraint, after: Option<u64>, next_epoch: u64) -> bool {
         match *constraint {
             Constraint::Bitwise(operator, left, right, result) => {
                 self.bitwise_facts(operator, left, right, result)
@@ -237,21 +259,27 @@ impl Graph {
                     | inexact
             }
             Constraint::Load(base, result) => {
-                let refs = self.load_contents(base);
+                let mut refs = storage::contents_since(&self.points[base], &self.memory, None, after);
+                refs.subtract(&self.container_storage);
                 self.points[result].union_with(&refs) | self.inexact_constants.insert(result)
             }
-            Constraint::Store(base, value) => self.store(base, self.points[value].clone()),
-            Constraint::CopyMemory(source, target) => self.store(target, self.contents(source)),
+            Constraint::Store(base, value) => storage::store_at(&self.points[base], &mut self.memory, &self.points[value], next_epoch),
+            Constraint::CopyMemory(source, target) => { let refs = storage::contents_since(&self.points[source], &self.memory, None, after);
+                storage::store_at(&self.points[target], &mut self.memory, &refs, next_epoch) },
             Constraint::Syscall(..) => false,
             Constraint::EscapeContents(_) => false,
             Constraint::FieldLoad(base, ref field, target) => {
-                let refs = self.field_contents(base, &field);
+                let refs = storage::contents_since(&self.points[base], &self.memory, Some(field), after);
                 self.points[target].union_with(&refs) | self.inexact_constants.insert(target)
             }
             Constraint::FieldStore(base, ref field, value) => {
                 let mut changed = false;
                 for root in self.points[base].iter() {
-                    changed |= self.memory[root].store_field(&field, &self.points[value]);
+                    let slot = &mut self.memory[root];
+                    if slot.store_field(field, &self.points[value]) {
+                        slot.modified = next_epoch;
+                        changed = true;
+                    }
                 }
                 changed
             }
@@ -260,20 +288,6 @@ impl Graph {
 
     fn contents(&self, base: Node) -> NodeSet {
         storage::contents(&self.points[base], &self.memory, None)
-    }
-
-    fn load_contents(&self, base: Node) -> NodeSet {
-        let mut refs = self.contents(base);
-        refs.subtract(&self.container_storage);
-        refs
-    }
-
-    fn field_contents(&self, base: Node, field: &str) -> NodeSet {
-        storage::contents(&self.points[base], &self.memory, Some(field))
-    }
-
-    fn store(&mut self, base: Node, refs: NodeSet) -> bool {
-        storage::store(&self.points[base], &mut self.memory, &refs)
     }
 
     fn syscall(&mut self, number: Node, args: &[Node]) -> bool {
@@ -377,12 +391,7 @@ impl Graph {
         if !closure.is_disjoint(&self.unmodeled_helpers) {
             return false;
         }
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| closure.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.allocations_in(&closure);
         if allocations.is_empty() {
             return false;
         }
@@ -448,12 +457,7 @@ impl Graph {
             return false;
         }
         let owners = self.call_closure(name, barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
             return false;
         }
@@ -495,12 +499,7 @@ impl Graph {
             return false;
         }
         let owners = self.call_closure(name, barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
             return false;
         }
@@ -558,12 +557,7 @@ impl Graph {
             return;
         }
         let owners = self.call_closure(name, &plan.barriers);
-        let allocations: BTreeSet<_> = self
-            .allocation_owner
-            .iter()
-            .filter(|(_, owner)| owners.contains(*owner))
-            .map(|(root, _)| *root)
-            .collect();
+        let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
             return;
         }
