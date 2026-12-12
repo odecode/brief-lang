@@ -1,3 +1,13 @@
+## 2026-12-12 — native tests lost declared link inputs (#237)
+
+`brievc test` compiled runnable fixtures to LLVM IR and linked them with a
+separate clang command. A fixture calling a function from `#Link<crypto>`
+built normally but failed to link under the test runner. Runnable tests now
+use the native build driver, including its resolved libraries and objects.
+Compile-fail tests still stop before linking so their diagnostics come from
+the compiler. The runner regression calls a function in a private archive
+and checks its return value.
+
 ## 2026-12-11 — allocating globals suppressed entry-node reclamation (#232)
 
 A module-level list disabled reclamation for the entire native process driver.
