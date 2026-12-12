@@ -12,9 +12,9 @@ use crate::ast::{Expr, Statement, TopLevel};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod closed;
-pub(crate) mod owner_jobs;
 pub(crate) mod node_set;
 pub(crate) mod overwrite_loop;
+pub(crate) mod owner_jobs;
 pub(crate) mod publication;
 mod socket_effects;
 pub(crate) mod storage;
@@ -132,19 +132,44 @@ pub(crate) enum Constraint {
 // identifies the same set. Memory reads also depend on writes through aliases.
 impl Constraint {
     pub(crate) fn inputs(
-        &self, points: &[NodeSet], constants: &[BTreeSet<i64>], inexact: &BTreeSet<Node>,
+        &self,
+        points: &[NodeSet],
+        constants: &[BTreeSet<i64>],
+        inexact: &BTreeSet<Node>,
         memory_epoch: u64,
     ) -> Option<(usize, usize, u64)> {
         match *self {
-            Self::Copy(source, _) => Some((points[source].len(), constants[source].len(),
-                inexact.contains(&source) as u64)),
-            Self::Store(base, value) | Self::FieldStore(base, _, value) =>
-                Some((points[base].len(), points[value].len(), 0)),
-            Self::Load(base, _) | Self::FieldLoad(base, _, _) =>
-                Some((points[base].len(), 0, memory_epoch)),
-            Self::CopyMemory(source, target) =>
-                Some((points[source].len(), points[target].len(), memory_epoch)),
+            Self::Copy(source, _) => Some((
+                points[source].len(),
+                constants[source].len(),
+                inexact.contains(&source) as u64,
+            )),
+            Self::Store(base, value) | Self::FieldStore(base, _, value) => {
+                Some((points[base].len(), points[value].len(), 0))
+            }
+            Self::Load(base, _) | Self::FieldLoad(base, _, _) => {
+                Some((points[base].len(), 0, memory_epoch))
+            }
+            Self::CopyMemory(source, target) => {
+                Some((points[source].len(), points[target].len(), memory_epoch))
+            }
             _ => None,
+        }
+    }
+}
+
+// Shared by clones of a registered graph. Resolve only on the same path that
+// needs the classification. A specialized declaration gets its own cache.
+pub(crate) struct ReturnType {
+    pub(crate) ty: crate::ast::Type,
+    pub(crate) pointer: std::sync::OnceLock<bool>,
+}
+
+impl From<crate::ast::Type> for ReturnType {
+    fn from(ty: crate::ast::Type) -> Self {
+        Self {
+            ty,
+            pointer: Default::default(),
         }
     }
 }
@@ -153,8 +178,7 @@ impl Constraint {
 struct Graph {
     universe: crate::type_universe::TypeUniverse,
     casts: std::sync::Arc<crate::casting::graph::CastingGraph>,
-    pointer_returns: BTreeSet<String>,
-    return_types: BTreeMap<String, crate::ast::Type>,
+    return_types: BTreeMap<String, std::sync::Arc<ReturnType>>,
     generics: BTreeMap<String, std::sync::Arc<crate::ast::Definition>>,
     bodies: BTreeMap<String, std::sync::Arc<(Vec<(String, crate::ast::Type)>, Vec<Statement>)>>,
     built: BTreeSet<String>,
@@ -243,7 +267,6 @@ impl Default for Graph {
         Self {
             universe: crate::type_universe::TypeUniverse::new(),
             casts: std::sync::Arc::new(crate::casting::graph::CastingGraph::new()),
-            pointer_returns: BTreeSet::new(),
             return_types: BTreeMap::new(),
             generics: BTreeMap::new(),
             bodies: BTreeMap::new(),
@@ -395,7 +418,12 @@ impl Graph {
     ) -> bool {
         let mut changed = false;
         for (constraint, last) in constraints.iter().zip(previous) {
-            let inputs = constraint.inputs(&self.points, &self.constants, &self.inexact_constants, *epoch);
+            let inputs = constraint.inputs(
+                &self.points,
+                &self.constants,
+                &self.inexact_constants,
+                *epoch,
+            );
             if inputs.is_some() && inputs == *last {
                 continue;
             }
@@ -406,7 +434,10 @@ impl Graph {
             *last = inputs;
             if self.apply(constraint, after, *epoch + 1) {
                 changed = true;
-                if matches!(constraint, Constraint::Store(..) | Constraint::FieldStore(..) | Constraint::CopyMemory(..)) {
+                if matches!(
+                    constraint,
+                    Constraint::Store(..) | Constraint::FieldStore(..) | Constraint::CopyMemory(..)
+                ) {
                     *epoch += 1;
                 }
             }
@@ -429,19 +460,28 @@ impl Graph {
                     | inexact
             }
             Constraint::Load(base, result) => {
-                let mut refs = storage::contents_since(&self.points[base], &self.memory, None, after);
+                let mut refs =
+                    storage::contents_since(&self.points[base], &self.memory, None, after);
+                // A raw element load sees stored values. The container's
+                // backing storage stays reachable through the container.
                 refs.subtract(&self.container_storage);
                 self.points[result].union_with(&refs) | self.inexact_constants.insert(result)
             }
-            Constraint::Store(base, value) => storage::store_at(&self.points[base], &mut self.memory, &self.points[value], next_epoch),
+            Constraint::Store(base, value) => storage::store_at(
+                &self.points[base],
+                &mut self.memory,
+                &self.points[value],
+                next_epoch,
+            ),
             Constraint::CopyMemory(source, target) => {
-                { let refs = storage::contents_since(&self.points[source], &self.memory, None, after);
-                storage::store_at(&self.points[target], &mut self.memory, &refs, next_epoch) }
+                let refs = storage::contents_since(&self.points[source], &self.memory, None, after);
+                storage::store_at(&self.points[target], &mut self.memory, &refs, next_epoch)
             }
             Constraint::Syscall(..) => false,
             Constraint::EscapeContents(_) => false,
             Constraint::FieldLoad(base, ref field, target) => {
-                let refs = storage::contents_since(&self.points[base], &self.memory, Some(field), after);
+                let refs =
+                    storage::contents_since(&self.points[base], &self.memory, Some(field), after);
                 self.points[target].union_with(&refs) | self.inexact_constants.insert(target)
             }
             Constraint::FieldStore(base, ref field, value) => {
@@ -605,7 +645,11 @@ impl Graph {
     /// pointer (`String`/`Ptr`), so the returned allocation can be unlinked by
     /// value at the frame boundary. A handle return (`List`, i64) cannot.
     fn returns_pointer(&self, name: &str) -> bool {
-        self.pointer_returns.contains(name)
+        self.return_types.get(name).is_some_and(|result| {
+            *result.pointer.get_or_init(|| {
+                self.casts.resolve_llvm_type(&self.universe, &result.ty, 64) == "ptr"
+            })
+        })
     }
 
     /// 2026-12-04 (#221/#220): a fresh owned pointer result may be transferred
@@ -880,7 +924,11 @@ pub(crate) fn registration_facts_for_test(
     crate::hir::reclamation::RegistrationFacts {
         bodies,
         generics: graph.generics.keys().cloned().collect(),
-        return_types: graph.return_types.clone(),
+        return_types: graph
+            .return_types
+            .iter()
+            .map(|(name, result)| (name.clone(), result.ty.clone()))
+            .collect(),
         entry_nodes: graph.entry_nodes.clone(),
         unsupported,
         constructors: graph.constructors.clone(),
@@ -1070,16 +1118,20 @@ pub(crate) fn analyze_with_loops(
     let owners: Vec<_> = index.bodies.keys().cloned().collect();
     let mut result = ReclamationPlan::default();
     let mut accumulator = Accumulator::default();
-    owner_jobs::for_each_ordered(&owners, |owner| {
-        let mut graph = index.clone();
-        graph.seed_incoming_storage(owner);
-        walk::build_owner(&mut graph, owner);
-        graph.solve();
-        let plan = graph.plan();
-        (graph, plan)
-    }, |owner, (graph, plan)| {
-        accumulator.absorb(owner, &graph, &plan, &mut result);
-    });
+    owner_jobs::for_each_ordered(
+        &owners,
+        |owner| {
+            let mut graph = index.clone();
+            graph.seed_incoming_storage(owner);
+            walk::build_owner(&mut graph, owner);
+            graph.solve();
+            let plan = graph.plan();
+            (graph, plan)
+        },
+        |owner, (graph, plan)| {
+            accumulator.absorb(owner, &graph, &plan, &mut result);
+        },
+    );
     accumulator.reclassify_safe_publishers(&mut result);
     // 2026-12-06 (escape partitioning): a publisher whose every stored value
     // is one of its own parameters is protected by an entry export — the value

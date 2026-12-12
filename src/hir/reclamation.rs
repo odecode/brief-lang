@@ -142,19 +142,23 @@ pub fn analyze(
     let owners: Vec<_> = index.bodies.keys().cloned().collect();
     let mut result = crate::analysis::reclamation::ReclamationPlan::default();
     let mut accumulator = Accumulator::default();
-    crate::analysis::reclamation::owner_jobs::for_each_ordered(&owners, |owner| {
-        let mut graph = index.clone();
-        graph
-            .inexact_constants
-            .extend(graph.callables[owner].params.iter().copied());
-        graph.seed_incoming_storage(owner);
-        walk::build_owner(&mut graph, owner);
-        graph.solve();
-        let plan = graph.plan();
-        (graph, plan)
-    }, |owner, (graph, plan)| {
-        accumulator.absorb(owner, &graph, &plan, &mut result);
-    });
+    crate::analysis::reclamation::owner_jobs::for_each_ordered(
+        &owners,
+        |owner| {
+            let mut graph = index.clone();
+            graph
+                .inexact_constants
+                .extend(graph.callables[owner].params.iter().copied());
+            graph.seed_incoming_storage(owner);
+            walk::build_owner(&mut graph, owner);
+            graph.solve();
+            let plan = graph.plan();
+            (graph, plan)
+        },
+        |owner, (graph, plan)| {
+            accumulator.absorb(owner, &graph, &plan, &mut result);
+        },
+    );
     accumulator.reclassify_safe_publishers(&mut result);
     // 2026-12-06 (escape partitioning): mirror of the AST publisher demotion.
     result.barriers.retain(|name| {

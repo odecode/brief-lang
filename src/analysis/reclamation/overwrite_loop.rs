@@ -44,20 +44,30 @@ pub(crate) fn has_candidate(items: &[TopLevel]) -> bool {
 }
 
 fn candidates(items: &[TopLevel]) -> impl Iterator<Item = (&str, usize, Output)> {
-    items.iter().filter_map(|item| match item {
-        TopLevel::Transaction(txn)
-            if txn.is_reactive && txn.contract.pre_condition == Expr::BeginProgram => Some(txn),
-        _ => None,
-    }).flat_map(|txn| {
-        txn.body.windows(2).enumerate().filter_map(move |(i, pair)| {
-            candidate(
-                pair,
-                &txn.body[..i],
-                &txn.body[i + 2..],
-                &txn.contract.post_condition,
-            ).map(|output| (txn.name.as_str(), i + 1, output))
+    items
+        .iter()
+        .filter_map(|item| match item {
+            TopLevel::Transaction(txn)
+                if txn.is_reactive && txn.contract.pre_condition == Expr::BeginProgram =>
+            {
+                Some(txn)
+            }
+            _ => None,
         })
-    })
+        .flat_map(|txn| {
+            txn.body
+                .windows(2)
+                .enumerate()
+                .filter_map(move |(i, pair)| {
+                    candidate(
+                        pair,
+                        &txn.body[..i],
+                        &txn.body[i + 2..],
+                        &txn.contract.post_condition,
+                    )
+                    .map(|output| (txn.name.as_str(), i + 1, output))
+                })
+        })
 }
 
 fn simple_bound(expr: &Expr, receiver: &str) -> bool {

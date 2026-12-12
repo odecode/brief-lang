@@ -4,7 +4,7 @@
 //! shapes identical so the parity gate compares only Builder output.
 
 use super::super::program::HirCallable;
-use crate::analysis::reclamation::{Constraint, ReclamationPlan, node_set::NodeSet, storage};
+use crate::analysis::reclamation::{Constraint, ReclamationPlan, ReturnType, node_set::NodeSet, storage};
 use crate::ast::{BinaryOpKind, Type};
 use crate::casting::graph::CastingGraph;
 use crate::type_universe::TypeUniverse;
@@ -23,8 +23,7 @@ pub(super) struct Callable {
 pub(super) struct Graph {
     pub(super) universe: TypeUniverse,
     pub(super) casts: std::sync::Arc<CastingGraph>,
-    pub(super) pointer_returns: BTreeSet<String>,
-    pub(super) return_types: BTreeMap<String, Type>,
+    pub(super) return_types: BTreeMap<String, std::sync::Arc<ReturnType>>,
     pub(super) generics: BTreeMap<String, std::sync::Arc<HirCallable>>,
     pub(super) bodies:
         BTreeMap<String, std::sync::Arc<(Vec<(String, Type)>, Vec<super::super::stmt::HirStmt>)>>,
@@ -81,7 +80,6 @@ impl Default for Graph {
         Self {
             universe: TypeUniverse::new(),
             casts: std::sync::Arc::new(CastingGraph::new()),
-            pointer_returns: BTreeSet::new(),
             return_types: BTreeMap::new(),
             generics: BTreeMap::new(),
             bodies: BTreeMap::new(),
@@ -166,7 +164,10 @@ impl Graph {
     pub(super) fn allocation(&mut self, owner: &str) -> Node {
         let root = self.root();
         self.allocation_owner.insert(root, owner.into());
-        self.owner_allocations.entry(owner.into()).or_default().push(root);
+        self.owner_allocations
+            .entry(owner.into())
+            .or_default()
+            .push(root);
         root
     }
 
@@ -222,10 +223,20 @@ impl Graph {
         self.constraints = constraints;
     }
 
-    fn propagate_once(&mut self, constraints: &[Constraint], previous: &mut [Option<(usize, usize, u64)>], epoch: &mut u64) -> bool {
+    fn propagate_once(
+        &mut self,
+        constraints: &[Constraint],
+        previous: &mut [Option<(usize, usize, u64)>],
+        epoch: &mut u64,
+    ) -> bool {
         let mut changed = false;
         for (constraint, last) in constraints.iter().zip(previous) {
-            let inputs = constraint.inputs(&self.points, &self.constants, &self.inexact_constants, *epoch);
+            let inputs = constraint.inputs(
+                &self.points,
+                &self.constants,
+                &self.inexact_constants,
+                *epoch,
+            );
             if inputs.is_some() && inputs == *last {
                 continue;
             }
@@ -236,7 +247,10 @@ impl Graph {
             *last = inputs;
             if self.apply(constraint, after, *epoch + 1) {
                 changed = true;
-                if matches!(constraint, Constraint::Store(..) | Constraint::FieldStore(..) | Constraint::CopyMemory(..)) {
+                if matches!(
+                    constraint,
+                    Constraint::Store(..) | Constraint::FieldStore(..) | Constraint::CopyMemory(..)
+                ) {
                     *epoch += 1;
                 }
             }
@@ -259,17 +273,28 @@ impl Graph {
                     | inexact
             }
             Constraint::Load(base, result) => {
-                let mut refs = storage::contents_since(&self.points[base], &self.memory, None, after);
+                let mut refs =
+                    storage::contents_since(&self.points[base], &self.memory, None, after);
+                // A raw element load sees stored values. The container's
+                // backing storage stays reachable through the container.
                 refs.subtract(&self.container_storage);
                 self.points[result].union_with(&refs) | self.inexact_constants.insert(result)
             }
-            Constraint::Store(base, value) => storage::store_at(&self.points[base], &mut self.memory, &self.points[value], next_epoch),
-            Constraint::CopyMemory(source, target) => { let refs = storage::contents_since(&self.points[source], &self.memory, None, after);
-                storage::store_at(&self.points[target], &mut self.memory, &refs, next_epoch) },
+            Constraint::Store(base, value) => storage::store_at(
+                &self.points[base],
+                &mut self.memory,
+                &self.points[value],
+                next_epoch,
+            ),
+            Constraint::CopyMemory(source, target) => {
+                let refs = storage::contents_since(&self.points[source], &self.memory, None, after);
+                storage::store_at(&self.points[target], &mut self.memory, &refs, next_epoch)
+            }
             Constraint::Syscall(..) => false,
             Constraint::EscapeContents(_) => false,
             Constraint::FieldLoad(base, ref field, target) => {
-                let refs = storage::contents_since(&self.points[base], &self.memory, Some(field), after);
+                let refs =
+                    storage::contents_since(&self.points[base], &self.memory, Some(field), after);
                 self.points[target].union_with(&refs) | self.inexact_constants.insert(target)
             }
             Constraint::FieldStore(base, ref field, value) => {
@@ -437,7 +462,11 @@ impl Graph {
     /// that lowers to a single pointer can be unlinked by value at the frame
     /// boundary.
     fn returns_pointer(&self, name: &str) -> bool {
-        self.pointer_returns.contains(name)
+        self.return_types.get(name).is_some_and(|result| {
+            *result.pointer.get_or_init(|| {
+                self.casts.resolve_llvm_type(&self.universe, &result.ty, 64) == "ptr"
+            })
+        })
     }
 
     /// Mirror of the AST `transfer_candidate`.

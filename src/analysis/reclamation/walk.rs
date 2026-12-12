@@ -82,9 +82,10 @@ fn register_item(graph: &mut Graph, item: &TopLevel, live: &std::collections::Ha
 
 fn register_definition(graph: &mut Graph, definition: &crate::ast::Definition) {
     if !definition.type_params.is_empty() {
-        graph
-            .generics
-            .insert(definition.name.clone(), std::sync::Arc::new(definition.clone()));
+        graph.generics.insert(
+            definition.name.clone(),
+            std::sync::Arc::new(definition.clone()),
+        );
         return;
     }
     register_callable(graph, &definition.name, definition.parameters.len());
@@ -113,12 +114,9 @@ fn register_result(
         _ => false,
     };
     if let Some(ty) = ty {
-        if graph.casts.resolve_llvm_type(&graph.universe, &ty, 64) == "ptr" {
-            graph.pointer_returns.insert(name.into());
-        } else {
-            graph.pointer_returns.remove(name);
-        }
-        graph.return_types.insert(name.into(), ty);
+        graph
+            .return_types
+            .insert(name.into(), std::sync::Arc::new(ty.into()));
     }
     if scalar {
         return;
@@ -1231,7 +1229,7 @@ impl Builder<'_> {
                         self.graph
                             .return_types
                             .get(&target)
-                            .cloned()
+                            .map(|result| result.ty.clone())
                             .or_else(|| self.generic_result(&target, &arguments))
                     }
                 }
@@ -1240,11 +1238,11 @@ impl Builder<'_> {
                 .graph
                 .return_types
                 .get(name)
-                .cloned()
+                .map(|result| result.ty.clone())
                 .or_else(|| self.generic_result(name, arguments))
                 .or_else(|| {
                     let target = self.free_member_target(name, arguments)?;
-                    self.graph.return_types.get(&target).cloned()
+                    self.graph.return_types.get(&target).map(|result| result.ty.clone())
                 })
                 .or_else(|| {
                     use crate::intrinsic_signatures::ReturnKind;

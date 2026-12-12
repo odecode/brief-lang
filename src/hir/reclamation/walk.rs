@@ -203,7 +203,9 @@ fn register_transaction(graph: &mut Graph, callable: &HirCallable) {
         .iter()
         .map(|param| (param.name.clone(), param.ty.clone()))
         .collect();
-    graph.bodies.insert(callable.name.clone(), std::sync::Arc::new((params, body)));
+    graph
+        .bodies
+        .insert(callable.name.clone(), std::sync::Arc::new((params, body)));
     register_result(
         graph,
         &callable.name,
@@ -234,12 +236,9 @@ fn register_result(graph: &mut Graph, name: &str, output: Option<&HirOutput>, vo
         _ => false,
     };
     if let Some(ty) = ty {
-        if graph.casts.resolve_llvm_type(&graph.universe, &ty, 64) == "ptr" {
-            graph.pointer_returns.insert(name.into());
-        } else {
-            graph.pointer_returns.remove(name);
-        }
-        graph.return_types.insert(name.into(), ty);
+        graph
+            .return_types
+            .insert(name.into(), std::sync::Arc::new(ty.into()));
     }
     if scalar {
         return;
@@ -291,7 +290,9 @@ fn register_defaults(graph: &mut Graph, program: &HirProgram) {
         }
         let mut generic = callable.clone();
         generic.type_params = vec!["Self".into()];
-        graph.generics.insert(callable.name.clone(), std::sync::Arc::new(generic));
+        graph
+            .generics
+            .insert(callable.name.clone(), std::sync::Arc::new(generic));
     }
 }
 
@@ -1207,7 +1208,7 @@ impl Builder<'_> {
                     self.graph
                         .return_types
                         .get(&target)
-                        .cloned()
+                        .map(|result| result.ty.clone())
                         .or_else(|| self.generic_result(&target, &arguments))
                 }
             }
@@ -1218,11 +1219,11 @@ impl Builder<'_> {
         self.graph
             .return_types
             .get(callee)
-            .cloned()
+            .map(|result| result.ty.clone())
             .or_else(|| self.generic_result(callee, args))
             .or_else(|| {
                 let target = self.free_member_target(callee, args)?;
-                self.graph.return_types.get(&target).cloned()
+                self.graph.return_types.get(&target).map(|result| result.ty.clone())
             })
             .or_else(|| {
                 use crate::intrinsic_signatures::ReturnKind;
