@@ -43,11 +43,12 @@ pub(crate) fn for_each_ordered<T: Send>(
             // size even on hosts where new Rust threads default to 2 MiB.
             let worker = thread::Builder::new().stack_size(32 * 1024 * 1024);
             let started = worker.spawn_scoped(scope, move || {
-                for owner in owners.iter().skip(lane).step_by(workers) {
-                    if send.send(solve(owner)).is_err() {
-                        return;
-                    }
-                }
+                // A disconnected reducer has stopped consuming this lane.
+                let _ = owners
+                    .iter()
+                    .skip(lane)
+                    .step_by(workers)
+                    .try_for_each(|owner| send.send(solve(owner)));
             });
             results.push(started.ok().map(|_| receive));
         }
