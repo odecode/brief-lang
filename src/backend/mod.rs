@@ -673,20 +673,35 @@ pub fn analyze_program(
             &|_| None,
         )
     };
-    let (ast, overwrite_loops) =
-        crate::analysis::reclamation::analyze_with_loops(items, &defn_liveness.live, type_universe);
-    let reclamation = if hir_emit_enabled() {
+    // HIR emission consumes the HIR plan. In release builds the AST plan's
+    // only other consumer is the overwrite-loop proof. With no candidate
+    // its answer is already known, even if the two ownership plans differ.
+    let use_hir = hir_emit_enabled();
+    let need_ast = !use_hir
+        || cfg!(debug_assertions)
+        || std::env::var_os("BRIEV_DRIFT_DIR").is_some()
+        || std::env::var_os("BRIEV_DIAG_RECLAMATION").is_some()
+        || crate::analysis::reclamation::overwrite_loop::has_candidate(items);
+    let ast_analysis = need_ast.then(|| {
+        crate::analysis::reclamation::analyze_with_loops(items, &defn_liveness.live, type_universe)
+    });
+    let (reclamation, overwrite_loops) = if use_hir {
         let h = crate::hir::reclamation::analyze(&hir, items, type_universe);
-        if h != ast {
-            if let Ok(dir) = std::env::var("BRIEV_DRIFT_DIR") {
-                let _ = std::fs::write(format!("{dir}/left.json"), format!("{h:#?}"));
-                let _ = std::fs::write(format!("{dir}/right.json"), format!("{ast:#?}"));
+        let loops = if let Some((ast, loops)) = ast_analysis {
+            if h != ast {
+                if let Ok(dir) = std::env::var("BRIEV_DRIFT_DIR") {
+                    let _ = std::fs::write(format!("{dir}/left.json"), format!("{h:#?}"));
+                    let _ = std::fs::write(format!("{dir}/right.json"), format!("{ast:#?}"));
+                }
+                debug_assert_eq!(h, ast, "HIR/AST reclamation-plan drift");
             }
-            debug_assert_eq!(h, ast, "HIR/AST reclamation-plan drift");
-        }
-        h
+            loops
+        } else {
+            Default::default()
+        };
+        (h, loops)
     } else {
-        ast
+        ast_analysis.expect("AST emission requires the AST ownership plan")
     };
     let mut owned_tail_params = crate::hir::owned_storage::OwnedTailLoopPlan::new();
     let mut static_returns = crate::hir::owned_storage::StaticReturnSummary::new();

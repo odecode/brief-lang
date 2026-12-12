@@ -31,30 +31,33 @@ pub(super) fn analyze(items: &[TopLevel], index: &Graph, plan: &ReclamationPlan)
     if !(plan.entry_region || plan.post_init_entry_region) {
         return loops;
     }
-    for item in items {
-        if let TopLevel::Transaction(txn) = item {
-            if txn.is_reactive && txn.contract.pre_condition == Expr::BeginProgram {
-                collect_loops(txn, index, &mut loops);
-            }
+    for (name, index_in_body, output) in candidates(items) {
+        if independent(index, &output) {
+            loops.insert((name.to_owned(), index_in_body), output);
         }
     }
     loops
 }
 
-fn collect_loops(txn: &crate::ast::Transaction, index: &Graph, loops: &mut Plan) {
-    for (i, pair) in txn.body.windows(2).enumerate() {
-        let Some(output) = candidate(
-            pair,
-            &txn.body[..i],
-            &txn.body[i + 2..],
-            &txn.contract.post_condition,
-        ) else {
-            continue;
-        };
-        if independent(index, &output) {
-            loops.insert((txn.name.clone(), i + 1), output);
-        }
-    }
+pub(crate) fn has_candidate(items: &[TopLevel]) -> bool {
+    candidates(items).next().is_some()
+}
+
+fn candidates(items: &[TopLevel]) -> impl Iterator<Item = (&str, usize, Output)> {
+    items.iter().filter_map(|item| match item {
+        TopLevel::Transaction(txn)
+            if txn.is_reactive && txn.contract.pre_condition == Expr::BeginProgram => Some(txn),
+        _ => None,
+    }).flat_map(|txn| {
+        txn.body.windows(2).enumerate().filter_map(move |(i, pair)| {
+            candidate(
+                pair,
+                &txn.body[..i],
+                &txn.body[i + 2..],
+                &txn.contract.post_condition,
+            ).map(|output| (txn.name.as_str(), i + 1, output))
+        })
+    })
 }
 
 fn simple_bound(expr: &Expr, receiver: &str) -> bool {
