@@ -12,6 +12,7 @@ use crate::ast::{Expr, Statement, TopLevel};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod closed;
+pub(crate) mod owner_jobs;
 pub(crate) mod node_set;
 pub(crate) mod overwrite_loop;
 pub(crate) mod publication;
@@ -165,10 +166,11 @@ impl Constraint {
 #[derive(Clone)]
 struct Graph {
     universe: crate::type_universe::TypeUniverse,
-    casts: std::rc::Rc<crate::casting::graph::CastingGraph>,
+    casts: std::sync::Arc<crate::casting::graph::CastingGraph>,
+    pointer_returns: BTreeSet<String>,
     return_types: BTreeMap<String, crate::ast::Type>,
-    generics: BTreeMap<String, crate::ast::Definition>,
-    bodies: BTreeMap<String, std::rc::Rc<(Vec<(String, crate::ast::Type)>, Vec<Statement>)>>,
+    generics: BTreeMap<String, std::sync::Arc<crate::ast::Definition>>,
+    bodies: BTreeMap<String, std::sync::Arc<(Vec<(String, crate::ast::Type)>, Vec<Statement>)>>,
     built: BTreeSet<String>,
     handle_returns: BTreeSet<String>,
     default_encoding_targets: BTreeSet<String>,
@@ -254,7 +256,8 @@ impl Default for Graph {
     fn default() -> Self {
         Self {
             universe: crate::type_universe::TypeUniverse::new(),
-            casts: std::rc::Rc::new(crate::casting::graph::CastingGraph::new()),
+            casts: std::sync::Arc::new(crate::casting::graph::CastingGraph::new()),
+            pointer_returns: BTreeSet::new(),
             return_types: BTreeMap::new(),
             generics: BTreeMap::new(),
             bodies: BTreeMap::new(),
@@ -614,10 +617,7 @@ impl Graph {
     /// pointer (`String`/`Ptr`), so the returned allocation can be unlinked by
     /// value at the frame boundary. A handle return (`List`, i64) cannot.
     fn returns_pointer(&self, name: &str) -> bool {
-        self.return_types
-            .get(name)
-            .map(|ty| self.casts.resolve_llvm_type(&self.universe, ty, 64) == "ptr")
-            .unwrap_or(false)
+        self.pointer_returns.contains(name)
     }
 
     /// 2026-12-04 (#221/#220): a fresh owned pointer result may be transferred
@@ -923,7 +923,7 @@ pub(crate) fn constraints_for_test(
     }
     for item in items {
         if let TopLevel::ProtocolDef(protocol) = item {
-            std::rc::Rc::make_mut(&mut index.casts).register_protocol_def(protocol);
+            std::sync::Arc::make_mut(&mut index.casts).register_protocol_def(protocol);
         }
     }
     walk::register(&mut index, items, &std::collections::HashSet::new());
@@ -1058,7 +1058,7 @@ pub(crate) fn analyze_with_loops(
     }
     for item in items {
         if let TopLevel::ProtocolDef(protocol) = item {
-            std::rc::Rc::make_mut(&mut index.casts).register_protocol_def(protocol);
+            std::sync::Arc::make_mut(&mut index.casts).register_protocol_def(protocol);
         }
     }
     // 2026-12-05 (#223): the iteration-boundary consumer for a recursive
@@ -1082,15 +1082,16 @@ pub(crate) fn analyze_with_loops(
     let owners: Vec<_> = index.bodies.keys().cloned().collect();
     let mut result = ReclamationPlan::default();
     let mut accumulator = Accumulator::default();
-    for owner in owners {
+    owner_jobs::for_each_ordered(&owners, |owner| {
         let mut graph = index.clone();
-        graph.seed_incoming_storage(&owner);
-        walk::build_owner(&mut graph, &owner);
+        graph.seed_incoming_storage(owner);
+        walk::build_owner(&mut graph, owner);
         graph.solve();
         let plan = graph.plan();
-
-        accumulator.absorb(&owner, &graph, &plan, &mut result);
-    }
+        (graph, plan)
+    }, |owner, (graph, plan)| {
+        accumulator.absorb(owner, &graph, &plan, &mut result);
+    });
     accumulator.reclassify_safe_publishers(&mut result);
     // 2026-12-06 (escape partitioning): a publisher whose every stored value
     // is one of its own parameters is protected by an entry export — the value

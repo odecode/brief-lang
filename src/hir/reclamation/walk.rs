@@ -167,7 +167,7 @@ fn register_free(graph: &mut Graph, callable: &HirCallable) {
             if !callable.type_params.is_empty() {
                 graph
                     .generics
-                    .insert(callable.name.clone(), callable.clone());
+                    .insert(callable.name.clone(), std::sync::Arc::new(callable.clone()));
                 return;
             }
             register_definition(graph, callable);
@@ -186,7 +186,7 @@ fn register_definition(graph: &mut Graph, callable: &HirCallable) {
         .collect();
     graph.bodies.insert(
         callable.name.clone(),
-        std::rc::Rc::new((params, callable.body.statements.clone())),
+        std::sync::Arc::new((params, callable.body.statements.clone())),
     );
     register_result(graph, &callable.name, callable.outputs.as_ref(), false);
 }
@@ -203,7 +203,7 @@ fn register_transaction(graph: &mut Graph, callable: &HirCallable) {
         .iter()
         .map(|param| (param.name.clone(), param.ty.clone()))
         .collect();
-    graph.bodies.insert(callable.name.clone(), std::rc::Rc::new((params, body)));
+    graph.bodies.insert(callable.name.clone(), std::sync::Arc::new((params, body)));
     register_result(
         graph,
         &callable.name,
@@ -234,6 +234,11 @@ fn register_result(graph: &mut Graph, name: &str, output: Option<&HirOutput>, vo
         _ => false,
     };
     if let Some(ty) = ty {
+        if graph.casts.resolve_llvm_type(&graph.universe, &ty, 64) == "ptr" {
+            graph.pointer_returns.insert(name.into());
+        } else {
+            graph.pointer_returns.remove(name);
+        }
         graph.return_types.insert(name.into(), ty);
     }
     if scalar {
@@ -286,7 +291,7 @@ fn register_defaults(graph: &mut Graph, program: &HirProgram) {
         }
         let mut generic = callable.clone();
         generic.type_params = vec!["Self".into()];
-        graph.generics.insert(callable.name.clone(), generic);
+        graph.generics.insert(callable.name.clone(), std::sync::Arc::new(generic));
     }
 }
 

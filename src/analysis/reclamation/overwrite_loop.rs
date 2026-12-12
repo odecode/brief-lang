@@ -249,7 +249,7 @@ fn build_body(g: &mut Graph, out: &Output, item: &str, body: &[Statement], roots
     );
     g.bodies.insert(
         owner.into(),
-        std::rc::Rc::new((
+        std::sync::Arc::new((
             vec![
                 (out.receiver.clone(), Type::Custom(out.ty.clone())),
                 (item.to_string(), Type::int()),

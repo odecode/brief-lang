@@ -22,11 +22,12 @@ pub(super) struct Callable {
 #[derive(Clone)]
 pub(super) struct Graph {
     pub(super) universe: TypeUniverse,
-    pub(super) casts: std::rc::Rc<CastingGraph>,
+    pub(super) casts: std::sync::Arc<CastingGraph>,
+    pub(super) pointer_returns: BTreeSet<String>,
     pub(super) return_types: BTreeMap<String, Type>,
-    pub(super) generics: BTreeMap<String, HirCallable>,
+    pub(super) generics: BTreeMap<String, std::sync::Arc<HirCallable>>,
     pub(super) bodies:
-        BTreeMap<String, std::rc::Rc<(Vec<(String, Type)>, Vec<super::super::stmt::HirStmt>)>>,
+        BTreeMap<String, std::sync::Arc<(Vec<(String, Type)>, Vec<super::super::stmt::HirStmt>)>>,
     pub(super) built: BTreeSet<String>,
     pub(super) handle_returns: BTreeSet<String>,
     pub(super) default_encoding_targets: BTreeSet<String>,
@@ -78,7 +79,8 @@ impl Default for Graph {
     fn default() -> Self {
         Self {
             universe: TypeUniverse::new(),
-            casts: std::rc::Rc::new(CastingGraph::new()),
+            casts: std::sync::Arc::new(CastingGraph::new()),
+            pointer_returns: BTreeSet::new(),
             return_types: BTreeMap::new(),
             generics: BTreeMap::new(),
             bodies: BTreeMap::new(),
@@ -426,10 +428,7 @@ impl Graph {
     /// that lowers to a single pointer can be unlinked by value at the frame
     /// boundary.
     fn returns_pointer(&self, name: &str) -> bool {
-        self.return_types
-            .get(name)
-            .map(|ty| self.casts.resolve_llvm_type(&self.universe, ty, 64) == "ptr")
-            .unwrap_or(false)
+        self.pointer_returns.contains(name)
     }
 
     /// Mirror of the AST `transfer_candidate`.

@@ -84,13 +84,13 @@ fn register_definition(graph: &mut Graph, definition: &crate::ast::Definition) {
     if !definition.type_params.is_empty() {
         graph
             .generics
-            .insert(definition.name.clone(), definition.clone());
+            .insert(definition.name.clone(), std::sync::Arc::new(definition.clone()));
         return;
     }
     register_callable(graph, &definition.name, definition.parameters.len());
     graph.bodies.insert(
         definition.name.clone(),
-        std::rc::Rc::new((definition.parameters.clone(), definition.body.clone())),
+        std::sync::Arc::new((definition.parameters.clone(), definition.body.clone())),
     );
     register_result(
         graph,
@@ -113,6 +113,11 @@ fn register_result(
         _ => false,
     };
     if let Some(ty) = ty {
+        if graph.casts.resolve_llvm_type(&graph.universe, &ty, 64) == "ptr" {
+            graph.pointer_returns.insert(name.into());
+        } else {
+            graph.pointer_returns.remove(name);
+        }
         graph.return_types.insert(name.into(), ty);
     }
     if scalar {
@@ -174,7 +179,7 @@ fn register_transaction(graph: &mut Graph, transaction: &crate::ast::Transaction
     ));
     graph.bodies.insert(
         transaction.name.clone(),
-        std::rc::Rc::new((transaction.parameters.clone(), body)),
+        std::sync::Arc::new((transaction.parameters.clone(), body)),
     );
     register_result(
         graph,

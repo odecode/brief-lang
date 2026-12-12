@@ -63,7 +63,7 @@ pub(crate) fn constraints_for_test(
         index.universe = universe.clone();
     }
     if let Some(casts) = casts {
-        index.casts = std::rc::Rc::new(casts.clone());
+        index.casts = std::sync::Arc::new(casts.clone());
     }
     walk::register(&mut index, program);
     if std::env::var_os("BRIEV_DIAG_RECLAMATION").is_some() {
@@ -126,7 +126,7 @@ pub fn analyze(
     // invisible (find_path returns None), causing spurious barriers.
     for item in items {
         if let crate::ast::TopLevel::ProtocolDef(protocol) = item {
-            std::rc::Rc::make_mut(&mut index.casts).register_protocol_def(protocol);
+            std::sync::Arc::make_mut(&mut index.casts).register_protocol_def(protocol);
         }
     }
     // 2026-12-05 (#223): mirror of the AST iteration-region prerequisite.
@@ -142,18 +142,19 @@ pub fn analyze(
     let owners: Vec<_> = index.bodies.keys().cloned().collect();
     let mut result = crate::analysis::reclamation::ReclamationPlan::default();
     let mut accumulator = Accumulator::default();
-    for owner in owners {
+    crate::analysis::reclamation::owner_jobs::for_each_ordered(&owners, |owner| {
         let mut graph = index.clone();
         graph
             .inexact_constants
-            .extend(graph.callables[&owner].params.iter().copied());
-        graph.seed_incoming_storage(&owner);
-        walk::build_owner(&mut graph, &owner);
+            .extend(graph.callables[owner].params.iter().copied());
+        graph.seed_incoming_storage(owner);
+        walk::build_owner(&mut graph, owner);
         graph.solve();
         let plan = graph.plan();
-
-        accumulator.absorb(&owner, &graph, &plan, &mut result);
-    }
+        (graph, plan)
+    }, |owner, (graph, plan)| {
+        accumulator.absorb(owner, &graph, &plan, &mut result);
+    });
     accumulator.reclassify_safe_publishers(&mut result);
     // 2026-12-06 (escape partitioning): mirror of the AST publisher demotion.
     result.barriers.retain(|name| {
