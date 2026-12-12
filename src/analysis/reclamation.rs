@@ -11,6 +11,8 @@
 use crate::ast::{Expr, Statement, TopLevel};
 use std::collections::{BTreeMap, BTreeSet};
 
+use owner_jobs::RootFacts;
+
 mod closed;
 pub(crate) mod node_set;
 pub(crate) mod overwrite_loop;
@@ -1126,10 +1128,32 @@ pub(crate) fn analyze_with_loops(
             walk::build_owner(&mut graph, owner);
             graph.solve();
             let plan = graph.plan();
-            (graph, plan)
+            if std::env::var_os("BRIEV_DIAG_RECLAMATION").is_some() {
+                eprintln!(
+                    "reclamation root {owner}: barriers={:?}, closed={:?}, regions={:?}, reasons={:?}, unsupported={:?}",
+                    plan.barriers,
+                    plan.closed_regions,
+                    plan.regions,
+                    plan.reasons,
+                    graph.unsupported
+                );
+            }
+            let dependencies = graph
+                .built
+                .iter()
+                .map(|name| (name.clone(), graph.call_closure(name, &Default::default())))
+                .collect();
+            let facts = RootFacts {
+                allocating: graph.owner_allocations.into_keys().collect(),
+                dependencies,
+                default_encoding_targets: graph.default_encoding_targets,
+                publish_exports: graph.publish_exports,
+                publish_uncovered: graph.publish_uncovered,
+            };
+            (facts, plan)
         },
-        |owner, (graph, plan)| {
-            accumulator.absorb(owner, &graph, &plan, &mut result);
+        |owner, (facts, plan)| {
+            accumulator.absorb(owner, facts, plan, &mut result);
         },
     );
     accumulator.reclassify_safe_publishers(&mut result);
@@ -1220,25 +1244,17 @@ impl Accumulator {
     fn absorb(
         &mut self,
         owner: &str,
-        graph: &Graph,
-        plan: &ReclamationPlan,
+        facts: RootFacts,
+        plan: ReclamationPlan,
         result: &mut ReclamationPlan,
     ) {
-        self.allocating
-            .extend(graph.allocation_owner.values().cloned());
-        record_dependencies(graph, &mut self.dependencies);
-        if std::env::var_os("BRIEV_DIAG_RECLAMATION").is_some() {
-            eprintln!(
-                "reclamation root {owner}: barriers={:?}, closed={:?}, regions={:?}, reasons={:?}, unsupported={:?}",
-                plan.barriers, plan.closed_regions, plan.regions, plan.reasons, graph.unsupported
-            );
+        self.allocating.extend(facts.allocating);
+        for (name, calls) in facts.dependencies {
+            self.dependencies.entry(name).or_default().extend(calls);
         }
         if plan.regions.contains(owner) {
             result.regions.insert(owner.to_string());
         }
-        result
-            .transfer_returns
-            .extend(plan.transfer_returns.iter().cloned());
         if plan.transfer_returns.contains(owner) {
             self.own_transfer.insert(owner.to_string());
         }
@@ -1248,36 +1264,35 @@ impl Accumulator {
         if plan.iteration_regions.contains(owner) {
             self.iteration_regions.insert(owner.to_string());
         }
-        result.barriers.extend(plan.barriers.iter().cloned());
-        self.publish_only.extend(plan.publish_only.iter().cloned());
-        self.escape_barriers
-            .extend(plan.escape_barriers.iter().cloned());
-        for (publisher, sites) in &plan.publish_sites {
+        result.transfer_returns.extend(plan.transfer_returns);
+        result.barriers.extend(plan.barriers);
+        self.publish_only.extend(plan.publish_only);
+        self.escape_barriers.extend(plan.escape_barriers);
+        for (publisher, sites) in plan.publish_sites {
             self.publish_sites
-                .entry(publisher.clone())
+                .entry(publisher)
                 .or_default()
-                .extend(sites.iter().copied());
+                .extend(sites);
         }
-        result.known.extend(plan.known.iter().cloned());
+        result.known.extend(plan.known);
         result
             .default_encoding_targets
-            .extend(graph.default_encoding_targets.iter().cloned());
+            .extend(facts.default_encoding_targets);
         // 2026-12-05 (#220 R1): a root's plan records reasons for barriers it
         // seeded (escape owners, unsupported, publishers) and classified,
         // which may include other callables. Merge the whole map so the
         // accumulated plan stays consistent with `result.barriers`; first
         // reason in sorted-owner order wins.
-        for (name, reason) in &plan.reasons {
-            result.reasons.entry(name.clone()).or_insert(reason.clone());
+        for (name, reason) in plan.reasons {
+            result.reasons.entry(name).or_insert(reason);
         }
-        for (publisher, indices) in &graph.publish_exports {
+        for (publisher, indices) in facts.publish_exports {
             self.publish_exports
-                .entry(publisher.clone())
+                .entry(publisher)
                 .or_default()
-                .extend(indices.iter().copied());
+                .extend(indices);
         }
-        self.publish_uncovered
-            .extend(graph.publish_uncovered.iter().cloned());
+        self.publish_uncovered.extend(facts.publish_uncovered);
     }
 
     /// 2026-11-09: a publisher barriered only for publish-into-incoming may be
@@ -1311,15 +1326,6 @@ impl Accumulator {
             .filter(|(_, calls)| !calls.is_disjoint(&allocating))
             .map(|(owner, _)| owner)
             .collect();
-    }
-}
-
-fn record_dependencies(graph: &Graph, dependencies: &mut BTreeMap<String, BTreeSet<String>>) {
-    for built in &graph.built {
-        dependencies
-            .entry(built.clone())
-            .or_default()
-            .extend(graph.call_closure(built, &BTreeSet::new()));
     }
 }
 

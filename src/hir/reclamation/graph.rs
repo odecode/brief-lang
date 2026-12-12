@@ -4,7 +4,9 @@
 //! shapes identical so the parity gate compares only Builder output.
 
 use super::super::program::HirCallable;
-use crate::analysis::reclamation::{Constraint, ReclamationPlan, ReturnType, node_set::NodeSet, storage};
+use crate::analysis::reclamation::{
+    Constraint, ReclamationPlan, ReturnType, node_set::NodeSet, storage,
+};
 use crate::ast::{BinaryOpKind, Type};
 use crate::casting::graph::CastingGraph;
 use crate::type_universe::TypeUniverse;
@@ -45,7 +47,7 @@ pub(super) struct Graph {
     pub(super) container_storage: NodeSet,
     pub(super) constraints: Vec<Constraint>,
     pub(super) allocation_owner: BTreeMap<Node, String>,
-    owner_allocations: BTreeMap<String, Vec<Node>>,
+    pub(super) owner_allocations: BTreeMap<String, Vec<Node>>,
     pub(super) callables: BTreeMap<String, Callable>,
     pub(super) globals: BTreeMap<String, Node>,
     pub(super) global_types: BTreeMap<String, Type>,

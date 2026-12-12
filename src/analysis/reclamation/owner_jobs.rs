@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Each root is solved from an independent copy of the registered graph.
 //! Consume solutions in declaration-key order: the first diagnostic wins.
+use std::collections::{BTreeMap, BTreeSet};
 use std::{sync::mpsc, thread};
+
+/// Only these graph facts survive a root. Drop its working graph on the
+/// worker that allocated it before publishing the result to the reducer.
+pub(crate) struct RootFacts {
+    pub allocating: Vec<String>,
+    pub dependencies: Vec<(String, BTreeSet<String>)>,
+    pub default_encoding_targets: BTreeSet<String>,
+    pub publish_exports: BTreeMap<String, BTreeSet<usize>>,
+    pub publish_uncovered: BTreeSet<String>,
+}
 
 pub(crate) fn for_each_ordered<T: Send>(
     owners: &[String],
@@ -26,7 +37,7 @@ pub(crate) fn for_each_ordered<T: Send>(
     thread::scope(|scope| {
         let mut results = Vec::with_capacity(workers);
         for lane in 0..workers {
-            let (send, receive) = mpsc::sync_channel(0);
+            let (send, receive) = mpsc::sync_channel(4);
             let solve = &solve;
             // The walk is recursive. Match the compiler's configured stack
             // size even on hosts where new Rust threads default to 2 MiB.
