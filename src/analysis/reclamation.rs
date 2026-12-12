@@ -127,6 +127,41 @@ pub(crate) enum Constraint {
     FieldStore(Node, String, Node),
 }
 
+// During a solve the points, constants and each memory slot only grow.
+// Count precisely the inputs a transfer reads; unchanged counts therefore
+// prove the transfer would add nothing on this sweep. Reads include the
+// contents of every alias, even when the base's own points have not changed.
+impl Constraint {
+    pub(crate) fn inputs(
+        &self,
+        points: &[NodeSet],
+        constants: &[BTreeSet<i64>],
+        inexact: &BTreeSet<Node>,
+        memory: &[storage::RootMemory<NodeSet>],
+    ) -> Option<(usize, usize, u128)> {
+        let (source, field, destinations) = match *self {
+            Self::Copy(source, _) => return Some((
+                points[source].len(), constants[source].len(), inexact.contains(&source) as u128,
+            )),
+            Self::Store(base, value) | Self::FieldStore(base, _, value) =>
+                return Some((points[base].len(), points[value].len(), 0)),
+            Self::Load(base, _) => (base, None, 0),
+            Self::FieldLoad(base, ref field, _) => (base, Some(field), 0),
+            Self::CopyMemory(source, target) => (source, None, points[target].len()),
+            _ => return None,
+        };
+        let facts = points[source].iter().map(|root| {
+            let slot = &memory[root];
+            match field {
+                None => slot.contents().len() as u128,
+                Some(name) => slot.raw.len() as u128
+                    + slot.fields.get(name).map_or(0, |set| set.len()) as u128,
+            }
+        }).sum();
+        Some((points[source].len(), destinations, facts))
+    }
+}
+
 #[derive(Clone)]
 struct Graph {
     universe: crate::type_universe::TypeUniverse,
@@ -365,24 +400,11 @@ impl Graph {
     fn propagate_once(
         &mut self,
         constraints: &[Constraint],
-        previous: &mut [Option<(usize, usize, bool)>],
+        previous: &mut [Option<(usize, usize, u128)>],
     ) -> bool {
         let mut changed = false;
         for (constraint, last) in constraints.iter().zip(previous) {
-            // Within one solve, input sets only gain members. Equal lengths
-            // therefore mean identical inputs to these idempotent transfers.
-            // Loads also depend on changes to aliased memory and always run.
-            let inputs = match *constraint {
-                Constraint::Store(base, value) | Constraint::FieldStore(base, _, value) => {
-                    Some((self.points[base].len(), self.points[value].len(), false))
-                }
-                Constraint::Copy(source, _) => Some((
-                    self.points[source].len(),
-                    self.constants[source].len(),
-                    self.inexact_constants.contains(&source),
-                )),
-                _ => None,
-            };
+            let inputs = constraint.inputs(&self.points, &self.constants, &self.inexact_constants, &self.memory);
             if inputs.is_some() && inputs == *last {
                 continue;
             }

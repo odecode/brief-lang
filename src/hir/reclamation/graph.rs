@@ -189,31 +189,39 @@ impl Graph {
     pub(super) fn solve(&mut self) {
         self.publication
             .resolve(&mut self.incoming_store_owners, &mut self.publish_call_args);
-        while self.propagate_once() {}
-        for constraint in self.constraints.clone() {
+        let constraints = std::mem::take(&mut self.constraints);
+        let mut previous = vec![None; constraints.len()];
+        while self.propagate_once(&constraints, &mut previous) {}
+        for constraint in &constraints {
             match constraint {
                 Constraint::Syscall(number, args) => {
-                    self.syscall(number, &args);
+                    self.syscall(*number, args);
                 }
                 Constraint::EscapeContents(value) => {
-                    let refs = self.contents(value);
+                    let refs = self.contents(*value);
                     self.escaped.extend(refs.iter());
                 }
                 _ => {}
             }
         }
+        self.constraints = constraints;
     }
 
-    fn propagate_once(&mut self) -> bool {
+    fn propagate_once(&mut self, constraints: &[Constraint], previous: &mut [Option<(usize, usize, u128)>]) -> bool {
         let mut changed = false;
-        for constraint in self.constraints.clone() {
+        for (constraint, last) in constraints.iter().zip(previous) {
+            let inputs = constraint.inputs(&self.points, &self.constants, &self.inexact_constants, &self.memory);
+            if inputs.is_some() && inputs == *last {
+                continue;
+            }
+            *last = inputs;
             changed |= self.apply(constraint);
         }
         changed
     }
 
-    fn apply(&mut self, constraint: Constraint) -> bool {
-        match constraint {
+    fn apply(&mut self, constraint: &Constraint) -> bool {
+        match *constraint {
             Constraint::Bitwise(operator, left, right, result) => {
                 self.bitwise_facts(operator, left, right, result)
             }
@@ -234,11 +242,11 @@ impl Graph {
             Constraint::CopyMemory(source, target) => self.store(target, self.contents(source)),
             Constraint::Syscall(..) => false,
             Constraint::EscapeContents(_) => false,
-            Constraint::FieldLoad(base, field, target) => {
+            Constraint::FieldLoad(base, ref field, target) => {
                 let refs = self.field_contents(base, &field);
                 self.points[target].union_with(&refs) | self.inexact_constants.insert(target)
             }
-            Constraint::FieldStore(base, field, value) => {
+            Constraint::FieldStore(base, ref field, value) => {
                 let mut changed = false;
                 for root in self.points[base].iter() {
                     changed |= self.memory[root].store_field(&field, &self.points[value]);
