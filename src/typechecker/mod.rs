@@ -88,11 +88,11 @@ pub struct TypecheckContext<'a> {
     /// 2026-07-20: Parse ops per type, for literal construction resolution.
     /// Populated from AST TypeDef bodies in check_program.
     /// Key: type_name → Vec of Parse OperatorDefs.
-    parse_ops: HashMap<String, Vec<crate::ast::top::OperatorDef>>,
+    parse_ops: Cow<'a, HashMap<String, Vec<crate::ast::top::OperatorDef>>>,
     /// 2026-07-27: Type parent relationships for hierarchy walking.
     /// Populated from TypeDef.parent fields in check_program.
     /// type_parents[child] == parent_name.
-    type_parents: HashMap<String, String>,
+    type_parents: Cow<'a, HashMap<String, String>>,
     /// 2026-07-25: Function return types for user-defined functions.
     /// Populated by check_program before type-checking bodies.
     fn_return_types: Cow<'a, HashMap<String, Type>>,
@@ -136,7 +136,7 @@ pub struct TypecheckContext<'a> {
     /// 2026-07-31: Struct/obj field slots, keyed by type name. Used to
     /// typecheck `Expr::Field` (`p.name`) and to resolve the receiver type
     /// for `Expr::MethodCall`.
-    type_slots: HashMap<String, Vec<crate::ast::top::TypeDefSlot>>,
+    type_slots: Cow<'a, HashMap<String, Vec<crate::ast::top::TypeDefSlot>>>,
     /// 2026-09-11 (Part C, Electronics Briev): first-class component pins,
     /// keyed by type name. Consulted by `resolve_field_type` so `r1.a`
     /// resolves to the prelude `Pin` type — but NOT by struct-literal
@@ -212,21 +212,21 @@ pub struct TypecheckContext<'a> {
     /// 2026-08-22 (Phase 7a, SPEC §9.6): cell name → its PORT surface.
     /// Sealing: external field access on a cell resolves ONLY through these;
     /// anything else names the ports-only rule.
-    cell_ports: HashMap<String, Vec<(String, crate::ast::Type)>>,
+    cell_ports: Cow<'a, HashMap<String, Vec<(String, crate::ast::Type)>>>,
     /// 2026-10-05 (Phase 0.6, surface-capability gate): COMPONENT pins
     /// (TypeDef `pin` declarations) — split from `type_pins`, which now
     /// holds only CELL pins (core). Component pins resolve as fields only
     /// on the electronics surface; elsewhere the access names the surface
     /// boundary (the LLVM lane has no layout for a pin type — it used to
     /// panic at codegen, BUGS.md).
-    component_pins: HashMap<String, Vec<crate::ast::top::PinDecl>>,
+    component_pins: Cow<'a, HashMap<String, Vec<crate::ast::top::PinDecl>>>,
     /// Whether the checking unit is on the electronics surface (`.ebv`) —
     /// the only surface whose pipeline materializes component-pin layout.
     surface_electronics: bool,
     /// 2026-12-09 (W1, plan 2026-12-09-hardware-closure-and-allocation.md):
     /// Device register files — `device name @ 0xADDR { field: Type rw/ro/wo; … };`
     /// Each device is a name → its fields (with declared access).
-    devices: HashMap<String, crate::ast::top::DeviceDecl>,
+    devices: Cow<'a, HashMap<String, crate::ast::top::DeviceDecl>>,
 }
 
 impl<'a> TypecheckContext<'a> {
@@ -247,8 +247,8 @@ impl<'a> TypecheckContext<'a> {
             foreach_depth: 0,
             universe,
             casting_graph: crate::casting::graph::CastingGraph::new(),
-            parse_ops: HashMap::new(),
-            type_parents: HashMap::new(),
+            parse_ops: Cow::default(),
+            type_parents: Cow::default(),
             fn_return_types: Cow::default(),
             fn_type_params: Cow::default(),
             fn_type_param_bounds: Cow::default(),
@@ -257,7 +257,7 @@ impl<'a> TypecheckContext<'a> {
             optional_frgns: Cow::default(),
             regular_ops: Cow::default(),
             regular_bindings: Cow::default(),
-            type_slots: HashMap::new(),
+            type_slots: Cow::default(),
             type_pins: Cow::default(),
             type_members: Cow::default(),
             type_params: Cow::default(),
@@ -276,13 +276,13 @@ impl<'a> TypecheckContext<'a> {
             variant_cross_ops: Cow::default(),
             trait_assertions: Cow::default(),
             trait_defs: Cow::default(),
-            cell_ports: HashMap::new(),
+            cell_ports: Cow::default(),
             variant_defs: Cow::default(),
             ambiguous_variants: Cow::default(),
             trigger_pins: Cow::default(),
-            component_pins: HashMap::new(),
+            component_pins: Cow::default(),
             surface_electronics: false,
-            devices: HashMap::new(),
+            devices: Cow::default(),
         }
     }
 
@@ -974,7 +974,7 @@ impl<'a> TypecheckContext<'a> {
     pub fn register_parse_ops(&mut self, type_name: &str, ops: Vec<crate::ast::top::OperatorDef>) {
         let parse_ops: Vec<_> = ops.into_iter().filter(|d| d.op == "Parse").collect();
         if !parse_ops.is_empty() {
-            self.parse_ops.insert(type_name.to_string(), parse_ops);
+            self.parse_ops.to_mut().insert(type_name.to_string(), parse_ops);
         }
     }
 
@@ -987,7 +987,18 @@ impl<'a> TypecheckContext<'a> {
         bindings: Vec<OperatorBinding>,
         parent: Option<&Expr>,
     ) {
-        let defs: Vec<crate::ast::top::OperatorDef> = bindings
+        let defs = Self::parse_definitions(&bindings);
+        if !defs.is_empty() {
+            self.parse_ops.to_mut().insert(type_name.to_string(), defs);
+        }
+        if let Some(Expr::Identifier(pname)) = parent {
+            self.type_parents.to_mut()
+                .insert(type_name.to_string(), pname.clone());
+        }
+    }
+
+    fn parse_definitions(bindings: &[OperatorBinding]) -> Vec<crate::ast::top::OperatorDef> {
+        bindings
             .iter()
             .filter(|b| b.name == "Parse")
             .map(|b| crate::ast::top::OperatorDef {
@@ -1003,14 +1014,7 @@ impl<'a> TypecheckContext<'a> {
                 trusted_axiom: false,
                 span: b.span.clone(),
             })
-            .collect();
-        if !defs.is_empty() {
-            self.parse_ops.insert(type_name.to_string(), defs);
-        }
-        if let Some(Expr::Identifier(pname)) = parent {
-            self.type_parents
-                .insert(type_name.to_string(), pname.clone());
-        }
+            .collect()
     }
 
     /// 2026-07-18: Check if a variable name refers to a mutable state location.
@@ -7944,6 +7948,21 @@ pub fn check_program_with_target(
     let mut constant_defs: HashMap<String, crate::ast::Expr> = HashMap::new();
     collect_constants(items, &mut constant_defs);
 
+    let parse_ops = all_parse_bindings.iter().filter_map(|(name, bindings)| {
+        let ops = TypecheckContext::parse_definitions(bindings);
+        (!ops.is_empty()).then(|| (name.clone(), ops))
+    }).collect();
+    // Public cell outputs are fields for outside callers. A member context
+    // sees its original slots and binds port names separately.
+    let mut visible_slots = Cow::Borrowed(&all_type_slots);
+    for (name, ports) in &all_cell_ports {
+        for (port, ty) in ports {
+            visible_slots.to_mut().entry(name.clone()).or_default().push(crate::ast::top::TypeDefSlot {
+                name: port.clone(), ty: ty.clone(), bit_range: None,
+            });
+        }
+    }
+
     let env = CheckEnv {
         state_bindings: &state_bindings,
         init_bindings: &init_bindings,
@@ -7954,14 +7973,14 @@ pub fn check_program_with_target(
         constant_defs: &constant_defs,
         fn_type_params: &fn_type_params,
         fn_type_param_bounds: &fn_type_param_bounds,
-        all_parse_bindings: &all_parse_bindings,
+        parse_ops: &parse_ops,
         all_type_parents: &all_type_parents,
         all_regular_ops: &all_regular_ops,
         all_regular_bindings: &all_regular_bindings,
-        all_type_slots: &all_type_slots,
+        all_type_slots: &visible_slots,
         all_type_pins: &all_type_pins,
-        all_component_pins: all_component_pins.clone(),
-        all_devices: all_devices.clone(),
+        all_component_pins: &all_component_pins,
+        all_devices: &all_devices,
         surface_electronics,
         all_type_members: &all_type_members,
         all_type_params: &all_type_params,
@@ -7992,12 +8011,12 @@ pub fn check_program_with_target(
                             errors: &mut Vec<TypeError>|
      -> TypecheckContext<'_> {
         let mut mctx = TypecheckContext::new(universe);
-        mctx.type_parents = all_type_parents.clone();
+        mctx.type_parents = Cow::Borrowed(&all_type_parents);
         mctx.regular_ops = Cow::Borrowed(&all_regular_ops);
         mctx.regular_bindings = Cow::Borrowed(&all_regular_bindings);
-        mctx.type_slots = all_type_slots.clone();
+        mctx.type_slots = Cow::Borrowed(&all_type_slots);
         mctx.type_pins = Cow::Borrowed(&all_type_pins);
-        mctx.component_pins = all_component_pins.clone();
+        mctx.component_pins = Cow::Borrowed(&all_component_pins);
         mctx.surface_electronics = surface_electronics;
         mctx.type_members = Cow::Borrowed(&all_type_members);
         mctx.type_params = Cow::Borrowed(&all_type_params);
@@ -8809,7 +8828,7 @@ struct CheckEnv<'a> {
     /// 2026-10-13 (static trait-constrained generics): per-defn type-param
     /// bounds (param → optional trait name). See the context field.
     fn_type_param_bounds: &'a HashMap<String, Vec<(String, Option<String>)>>,
-    all_parse_bindings: &'a HashMap<String, Vec<OperatorBinding>>,
+    parse_ops: &'a HashMap<String, Vec<crate::ast::top::OperatorDef>>,
     all_type_parents: &'a HashMap<String, String>,
     all_regular_ops: &'a HashMap<String, Vec<crate::ast::top::OperatorDef>>,
     all_regular_bindings: &'a HashMap<String, Vec<crate::ast::top::OperatorBinding>>,
@@ -8818,11 +8837,11 @@ struct CheckEnv<'a> {
     all_type_pins: &'a HashMap<String, Vec<crate::ast::top::PinDecl>>,
     /// 2026-10-05 (surface-capability gate): COMPONENT (TypeDef) pins —
     /// resolve only on the electronics surface; see the context field.
-    all_component_pins: HashMap<String, Vec<crate::ast::top::PinDecl>>,
+    all_component_pins: &'a HashMap<String, Vec<crate::ast::top::PinDecl>>,
     /// 2026-12-09 (W1, plan 2026-12-09-hardware-closure-and-allocation.md):
     /// Device register files — `device name @ 0xADDR { field: Type rw/ro/wo; … };`
     /// Each device is a name → its fields (with declared access).
-    all_devices: HashMap<String, crate::ast::top::DeviceDecl>,
+    all_devices: &'a HashMap<String, crate::ast::top::DeviceDecl>,
     /// Whether the checking unit is on the electronics surface (`.ebv`).
     surface_electronics: bool,
     all_type_members: &'a HashMap<String, Vec<TopLevel>>,
@@ -8861,18 +8880,16 @@ fn make_typecheck_context<'a>(
 ) -> TypecheckContext<'a> {
     let mut ctx = TypecheckContext::new(universe);
     // 2026-07-27: Inject pre-collected parse bindings and type parents.
-    for (type_name, bindings) in env.all_parse_bindings {
-        ctx.register_parse_bindings(type_name, bindings.clone(), None);
-    }
-    ctx.type_parents = env.all_type_parents.clone();
+    ctx.parse_ops = Cow::Borrowed(env.parse_ops);
+    ctx.type_parents = Cow::Borrowed(env.all_type_parents);
     // 2026-07-31: Inject regular operator declarations for cross-type overloads.
     ctx.regular_ops = Cow::Borrowed(env.all_regular_ops);
     ctx.regular_bindings = Cow::Borrowed(env.all_regular_bindings);
     // 2026-07-31: Inject struct/obj slots and members for field/method access.
-    ctx.type_slots = env.all_type_slots.clone();
+    ctx.type_slots = Cow::Borrowed(env.all_type_slots);
     ctx.type_pins = Cow::Borrowed(env.all_type_pins);
-    ctx.component_pins = env.all_component_pins.clone();
-    ctx.devices = env.all_devices.clone();
+    ctx.component_pins = Cow::Borrowed(env.all_component_pins);
+    ctx.devices = Cow::Borrowed(env.all_devices);
     ctx.surface_electronics = env.surface_electronics;
     ctx.type_members = Cow::Borrowed(env.all_type_members);
     ctx.type_params = Cow::Borrowed(env.all_type_params);
@@ -8890,22 +8907,7 @@ fn make_typecheck_context<'a>(
     ctx.ambiguous_variants = Cow::Borrowed(env.ambiguous_bare_variants);
     ctx.trigger_pins = Cow::Borrowed(env.trigger_pins);
     // 2026-08-22 (Phase 7a): sealing surface + resolvable cell outputs.
-    for (cname, outs) in env.all_cell_ports {
-        let entry = ctx.cell_ports.entry(cname.clone()).or_default();
-        for (oname, oty) in outs {
-            entry.push((oname.clone(), oty.clone()));
-            // Output ports resolve as fields of the instance; inputs do NOT
-            // (they are supplied at construction).
-            ctx.type_slots
-                .entry(cname.clone())
-                .or_default()
-                .push(crate::ast::top::TypeDefSlot {
-                    name: oname.clone(),
-                    ty: oty.clone(),
-                    bit_range: None,
-                });
-        }
-    }
+    ctx.cell_ports = Cow::Borrowed(env.all_cell_ports);
     ctx.variant_cross_ops = Cow::Borrowed(env.all_cross_ops);
     // 2026-08-15 (coll plan): coll types accept `[]` and have a scaffolded
     // op surface.
