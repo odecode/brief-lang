@@ -24,8 +24,13 @@ pub(super) struct RootCalls<'a> {
     facts: HashMap<&'a str, Reach>,
 }
 
-impl<'a> RootCalls<'a> {
-    pub fn new(graph: &'a Graph) -> Self {
+struct RootEdges<'a> {
+    names: Vec<&'a str>,
+    edges: Vec<Vec<usize>>,
+}
+
+impl<'a> RootEdges<'a> {
+    fn new(graph: &'a Graph) -> Self {
         let mut names: BTreeSet<&str> = graph.built.iter().map(String::as_str).collect();
         for (name, body) in &graph.callables {
             if !body.calls.is_empty() {
@@ -51,42 +56,59 @@ impl<'a> RootCalls<'a> {
                     .collect()
             })
             .collect();
+        Self { names, edges }
+    }
 
-        let mut component_of = vec![usize::MAX; names.len()];
+    fn summarize(
+        &self,
+        vertices: &[usize],
+        component_of: &[usize],
+        summaries: &[Reach],
+        graph: &Graph,
+    ) -> (Reach, BTreeSet<usize>) {
+        let mut successors = BTreeSet::new();
+        let mutual = vertices.len() > 1;
+        let mut reach = Reach {
+            mutual,
+            recursive: mutual,
+            ..Default::default()
+        };
+        for &v in vertices {
+            reach.unsupported |= graph.unsupported.contains(self.names[v]);
+            reach.allocates |= graph.owner_allocations.contains_key(self.names[v]);
+            for &w in &self.edges[v] {
+                reach.recursive |= v == w;
+                if component_of[w] != component_of[v] {
+                    successors.insert(component_of[w]);
+                }
+            }
+        }
+        for &callee in &successors {
+            reach.unsupported |= summaries[callee].unsupported;
+            reach.allocates |= summaries[callee].allocates;
+        }
+        (reach, successors)
+    }
+}
+
+impl<'a> RootCalls<'a> {
+    pub fn new(graph: &'a Graph) -> Self {
+        let edges = RootEdges::new(graph);
+        let mut component_of = vec![usize::MAX; edges.names.len()];
         let mut components = Vec::new();
         let mut summaries: Vec<Reach> = Vec::new();
         let mut facts = HashMap::new();
         // Tarjan emits a component after all its external callees.
-        for vertices in crate::analysis::causality::tarjan_scc(edges.len(), &edges) {
+        for vertices in crate::analysis::causality::tarjan_scc(edges.names.len(), &edges.edges) {
             let id = components.len();
             for &v in &vertices {
                 component_of[v] = id;
             }
-            let mut successors = BTreeSet::new();
-            let mutual = vertices.len() > 1;
-            let mut reach = Reach {
-                mutual,
-                recursive: mutual,
-                ..Default::default()
-            };
-            for &v in &vertices {
-                reach.unsupported |= graph.unsupported.contains(names[v]);
-                reach.allocates |= graph.owner_allocations.contains_key(names[v]);
-                for &w in &edges[v] {
-                    reach.recursive |= v == w;
-                    if component_of[w] != id {
-                        successors.insert(component_of[w]);
-                    }
-                }
-            }
-            for &callee in &successors {
-                reach.unsupported |= summaries[callee].unsupported;
-                reach.allocates |= summaries[callee].allocates;
-            }
+            let (reach, successors) = edges.summarize(&vertices, &component_of, &summaries, graph);
             let mut members = Vec::with_capacity(vertices.len());
             for v in vertices {
-                facts.insert(names[v], reach);
-                members.push(names[v].to_owned());
+                facts.insert(edges.names[v], reach);
+                members.push(edges.names[v].to_owned());
             }
             members.sort_unstable();
             components.push(Component {
