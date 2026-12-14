@@ -246,7 +246,13 @@ impl Graph {
         self.constraints = constraints;
     }
 
-    pub(super) fn apply(&mut self, constraint: &Constraint, after: Option<u64>, next_epoch: u64, mut notify: impl FnMut(Node)) -> bool {
+    pub(super) fn apply(
+        &mut self,
+        constraint: &Constraint,
+        after: Option<u64>,
+        next_epoch: u64,
+        mut notify: impl FnMut(Node),
+    ) -> bool {
         match *constraint {
             Constraint::Bitwise(operator, left, right, result) => {
                 self.bitwise_facts(operator, left, right, result)
@@ -277,7 +283,13 @@ impl Graph {
             ),
             Constraint::CopyMemory(source, target) => {
                 let refs = storage::contents_since(&self.points[source], &self.memory, None, after);
-                storage::store_and_notify(&self.points[target], &mut self.memory, &refs, next_epoch, notify)
+                storage::store_and_notify(
+                    &self.points[target],
+                    &mut self.memory,
+                    &refs,
+                    next_epoch,
+                    notify,
+                )
             }
             Constraint::Syscall(..) => false,
             Constraint::BorrowingSyscall { .. } => false,
@@ -474,7 +486,9 @@ impl Graph {
         if reach.unsupported {
             return false;
         }
-        if !reach.allocates { return false; }
+        if !reach.allocates {
+            return false;
+        }
         let owners = self.call_closure(name, barriers);
         let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
@@ -513,7 +527,9 @@ impl Graph {
         if reach.unsupported {
             return false;
         }
-        if !reach.allocates { return false; }
+        if !reach.allocates {
+            return false;
+        }
         let owners = self.call_closure(name, barriers);
         let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
@@ -530,7 +546,13 @@ impl Graph {
         self.reachable(incoming).is_disjoint(&allocations)
     }
 
-    fn classify(&self, name: &str, callable: &Callable, reach: super::call_graph::Reach, plan: &mut ReclamationPlan) {
+    fn classify(
+        &self,
+        name: &str,
+        callable: &Callable,
+        reach: super::call_graph::Reach,
+        plan: &mut ReclamationPlan,
+    ) {
         if plan.barriers.contains(name) {
             return;
         }
@@ -565,7 +587,9 @@ impl Graph {
                 .insert(name.into(), "callee effects are not classified".into());
             return;
         }
-        if !reach.allocates { return; }
+        if !reach.allocates {
+            return;
+        }
         let owners = self.call_closure(name, &plan.barriers);
         let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
