@@ -509,7 +509,9 @@ impl Graph {
         if reach.unsupported {
             return false;
         }
-        if !reach.allocates { return false; }
+        if !reach.allocates {
+            return false;
+        }
         let owners = self.call_closure(name, barriers);
         let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
@@ -548,7 +550,9 @@ impl Graph {
         if reach.unsupported {
             return false;
         }
-        if !reach.allocates { return false; }
+        if !reach.allocates {
+            return false;
+        }
         let owners = self.call_closure(name, barriers);
         let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
@@ -565,7 +569,13 @@ impl Graph {
         self.reachable(incoming).is_disjoint(&allocations)
     }
 
-    fn classify(&self, name: &str, callable: &Callable, reach: super::call_graph::Reach, plan: &mut ReclamationPlan) {
+    fn classify(
+        &self,
+        name: &str,
+        callable: &Callable,
+        reach: super::call_graph::Reach,
+        plan: &mut ReclamationPlan,
+    ) {
         if plan.barriers.contains(name) {
             return;
         }
@@ -600,7 +610,9 @@ impl Graph {
                 .insert(name.into(), "callee effects are not classified".into());
             return;
         }
-        if !reach.allocates { return; }
+        if !reach.allocates {
+            return;
+        }
         let owners = self.call_closure(name, &plan.barriers);
         let allocations = self.allocations_in(&owners);
         if allocations.is_empty() {
