@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Index the call edges actually resolved in one ownership root. Specializations
+//! can differ between roots. Share a component only when its members and its
+//! already-interned successors are identical.
+use super::graph::Graph;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+#[derive(Hash, PartialEq, Eq)]
+struct Component {
+    members: Vec<String>,
+    callees: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Reach {
+    pub recursive: bool,
+    pub mutual: bool,
+    pub unsupported: bool,
+    pub allocates: bool,
+}
+
+pub(super) struct RootCalls<'a> {
+    components: Vec<Component>,
+    facts: HashMap<&'a str, Reach>,
+}
+
+impl<'a> RootCalls<'a> {
+    pub fn new(graph: &'a Graph) -> Self {
+        let mut names: BTreeSet<&str> = graph.built.iter().map(String::as_str).collect();
+        for (name, body) in &graph.callables {
+            if !body.calls.is_empty() {
+                names.insert(name);
+                names.extend(body.calls.iter().map(String::as_str));
+            }
+        }
+        let names: Vec<_> = names.into_iter().collect();
+        let indices: HashMap<_, _> = names
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name, i))
+            .collect();
+        let edges: Vec<Vec<usize>> = names
+            .iter()
+            .map(|name| {
+                graph
+                    .callables
+                    .get(*name)
+                    .into_iter()
+                    .flat_map(|body| &body.calls)
+                    .map(|next| indices[next.as_str()])
+                    .collect()
+            })
+            .collect();
+
+        let mut component_of = vec![usize::MAX; names.len()];
+        let mut components = Vec::new();
+        let mut summaries: Vec<Reach> = Vec::new();
+        let mut facts = HashMap::new();
+        // Tarjan emits a component after all its external callees.
+        for vertices in crate::analysis::causality::tarjan_scc(edges.len(), &edges) {
+            let id = components.len();
+            for &v in &vertices {
+                component_of[v] = id;
+            }
+            let mut successors = BTreeSet::new();
+            let mutual = vertices.len() > 1;
+            let mut reach = Reach {
+                mutual,
+                recursive: mutual,
+                ..Default::default()
+            };
+            for &v in &vertices {
+                reach.unsupported |= graph.unsupported.contains(names[v]);
+                reach.allocates |= graph.owner_allocations.contains_key(names[v]);
+                for &w in &edges[v] {
+                    reach.recursive |= v == w;
+                    if component_of[w] != id {
+                        successors.insert(component_of[w]);
+                    }
+                }
+            }
+            for &callee in &successors {
+                reach.unsupported |= summaries[callee].unsupported;
+                reach.allocates |= summaries[callee].allocates;
+            }
+            let mut members = Vec::with_capacity(vertices.len());
+            for v in vertices {
+                facts.insert(names[v], reach);
+                members.push(names[v].to_owned());
+            }
+            members.sort_unstable();
+            components.push(Component {
+                members,
+                callees: successors.into_iter().collect(),
+            });
+            summaries.push(reach);
+        }
+        Self { components, facts }
+    }
+
+    pub fn reach(&self, name: &str, graph: &Graph) -> Reach {
+        self.facts.get(name).copied().unwrap_or_else(|| Reach {
+            unsupported: graph.unsupported.contains(name),
+            allocates: graph.owner_allocations.contains_key(name),
+            ..Default::default()
+        })
+    }
+
+    pub fn dependencies(self) -> RootDependencies {
+        RootDependencies(self.components)
+    }
+}
+
+pub(super) struct RootDependencies(Vec<Component>);
+
+#[derive(Default)]
+pub(super) struct Dependencies {
+    interned: HashMap<Component, usize>,
+    built: BTreeMap<usize, BTreeSet<String>>,
+}
+
+impl Dependencies {
+    pub fn absorb(&mut self, root: RootDependencies, built: &BTreeSet<String>) {
+        let mut ids = Vec::with_capacity(root.0.len());
+        for mut component in root.0 {
+            for next in &mut component.callees {
+                *next = ids[*next];
+            }
+            component.callees.sort_unstable();
+            let next_id = self.interned.len();
+            let entry = self.interned.entry(component);
+            let id = match &entry {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(_) => next_id,
+            };
+            let owners = self.built.entry(id).or_default();
+            owners.extend(
+                entry
+                    .key()
+                    .members
+                    .iter()
+                    .filter(|name| built.contains(*name))
+                    .cloned(),
+            );
+            entry.or_insert(id);
+            ids.push(id);
+        }
+    }
+
+    pub fn mutating(self, allocating: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut ordered: Vec<_> = self.interned.into_iter().collect();
+        ordered.sort_unstable_by_key(|(_, id)| *id);
+        let mut reached = vec![false; ordered.len()];
+        for (component, id) in ordered {
+            reached[id] = component
+                .members
+                .iter()
+                .any(|name| allocating.contains(name))
+                || component.callees.iter().any(|&next| reached[next]);
+        }
+        self.built
+            .into_iter()
+            .filter(|(id, _)| reached[*id])
+            .flat_map(|(_, names)| names)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::reclamation::graph::Callable;
+
+    fn graph(edges: &[(&str, &[&str])]) -> Graph {
+        let mut graph = Graph::default();
+        for &(name, calls) in edges {
+            graph.built.insert(name.into());
+            graph.callables.insert(
+                name.into(),
+                Callable {
+                    calls: calls.iter().map(|&name| name.to_owned()).collect(),
+                    ..Default::default()
+                },
+            );
+        }
+        graph
+    }
+
+    #[test]
+    fn specialization_edges_stay_with_their_own_root() {
+        let a = graph(&[("a", &["shared"]), ("shared", &[])]);
+        let mut b = graph(&[("shared", &["cycle"]), ("cycle", &["shared", "alloc"])]);
+        b.owner_allocations.insert("alloc".into(), vec![0]);
+        b.unsupported.insert("alloc".into());
+        let mut dependencies = Dependencies::default();
+        let calls = RootCalls::new(&a);
+        assert!(!calls.reach("a", &a).allocates);
+        dependencies.absorb(calls.dependencies(), &a.built);
+        let calls = RootCalls::new(&b);
+        let summary = calls.reach("shared", &b);
+        assert!(summary.recursive && summary.mutual && summary.allocates && summary.unsupported);
+        dependencies.absorb(calls.dependencies(), &b.built);
+        assert_eq!(
+            dependencies.mutating(&BTreeSet::from(["alloc".into()])),
+            BTreeSet::from(["cycle".into(), "shared".into()])
+        );
+    }
+}
