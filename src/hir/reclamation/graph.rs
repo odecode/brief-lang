@@ -246,7 +246,13 @@ impl Graph {
         self.constraints = constraints;
     }
 
-    pub(super) fn apply(&mut self, constraint: &Constraint, after: Option<u64>, next_epoch: u64, mut notify: impl FnMut(Node)) -> bool {
+    pub(super) fn apply(
+        &mut self,
+        constraint: &Constraint,
+        after: Option<u64>,
+        next_epoch: u64,
+        mut notify: impl FnMut(Node),
+    ) -> bool {
         match *constraint {
             Constraint::Bitwise(operator, left, right, result) => {
                 self.bitwise_facts(operator, left, right, result)
@@ -277,7 +283,13 @@ impl Graph {
             ),
             Constraint::CopyMemory(source, target) => {
                 let refs = storage::contents_since(&self.points[source], &self.memory, None, after);
-                storage::store_and_notify(&self.points[target], &mut self.memory, &refs, next_epoch, notify)
+                storage::store_and_notify(
+                    &self.points[target],
+                    &mut self.memory,
+                    &refs,
+                    next_epoch,
+                    notify,
+                )
             }
             Constraint::Syscall(..) => false,
             Constraint::BorrowingSyscall { .. } => false,

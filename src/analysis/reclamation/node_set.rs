@@ -119,7 +119,10 @@ impl NodeSet {
     /// Nonempty words in node-ID order, for waking groups of constraints.
     pub(crate) fn words(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
         self.pages.iter().flat_map(|(page, words)| {
-            words.iter().enumerate().filter(|(_, bits)| **bits != 0)
+            words
+                .iter()
+                .enumerate()
+                .filter(|(_, bits)| **bits != 0)
                 .map(move |(offset, bits)| (page * PAGE_WORDS + offset, *bits))
         })
     }
