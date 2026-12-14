@@ -184,7 +184,7 @@ fn check_cycles(g: &mut CausalGraph) {
 
 /// Tarjan SCC (recursive — node counts are reactive txns per program,
 /// dozens at most). Returns components.
-fn tarjan_scc(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn tarjan_scc(n: usize, adj: &[Vec<usize>]) -> Vec<Vec<usize>> {
     struct State {
         index: Vec<usize>,
         low: Vec<usize>,
