@@ -197,6 +197,25 @@ mod proofs {
 
     #[kani::proof]
     #[kani::unwind(4)]
+    fn subscribers_wake_exactly_for_changed_storage_roots() {
+        let mut memory = [RootMemory::<WordFacts>::default(), RootMemory::default()];
+        let old = [kani::any::<u64>(), kani::any::<u64>()];
+        for (root, bits) in old.iter().enumerate() {
+            store_at(&WordFacts(1 << root), &mut memory, &WordFacts(*bits), 1);
+        }
+        let targets = WordFacts(kani::any::<u64>() & 3);
+        let value = WordFacts(kani::any());
+        let mut woken = WordFacts(0);
+        let changed = store_and_notify(&targets, &mut memory, &value, 2, |root| woken.insert(root));
+        assert_eq!(changed, woken.0 != 0);
+        for (root, before) in old.iter().enumerate() {
+            let expected = targets.0 & (1 << root) != 0 && value.0 & !before != 0;
+            assert_eq!(woken.0 & (1 << root) != 0, expected);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
     fn unchanged_aliases_can_read_only_storage_modified_since_their_last_visit() {
         let address = WordFacts(1);
         let mut memory = [RootMemory::<WordFacts>::default()];
