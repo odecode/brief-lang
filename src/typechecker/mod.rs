@@ -231,7 +231,8 @@ pub struct TypecheckContext<'a> {
 
 impl<'a> TypecheckContext<'a> {
     fn has_function(&self, name: &str) -> bool {
-        self.defined_fns.contains(name) || self.program_fns.is_some_and(|names| names.contains(name))
+        self.defined_fns.contains(name)
+            || self.program_fns.is_some_and(|names| names.contains(name))
     }
 
     pub fn new(universe: &'a TypeUniverse) -> Self {
@@ -974,7 +975,9 @@ impl<'a> TypecheckContext<'a> {
     pub fn register_parse_ops(&mut self, type_name: &str, ops: Vec<crate::ast::top::OperatorDef>) {
         let parse_ops: Vec<_> = ops.into_iter().filter(|d| d.op == "Parse").collect();
         if !parse_ops.is_empty() {
-            self.parse_ops.to_mut().insert(type_name.to_string(), parse_ops);
+            self.parse_ops
+                .to_mut()
+                .insert(type_name.to_string(), parse_ops);
         }
     }
 
@@ -992,7 +995,8 @@ impl<'a> TypecheckContext<'a> {
             self.parse_ops.to_mut().insert(type_name.to_string(), defs);
         }
         if let Some(Expr::Identifier(pname)) = parent {
-            self.type_parents.to_mut()
+            self.type_parents
+                .to_mut()
                 .insert(type_name.to_string(), pname.clone());
         }
     }
@@ -7948,18 +7952,27 @@ pub fn check_program_with_target(
     let mut constant_defs: HashMap<String, crate::ast::Expr> = HashMap::new();
     collect_constants(items, &mut constant_defs);
 
-    let parse_ops = all_parse_bindings.iter().filter_map(|(name, bindings)| {
-        let ops = TypecheckContext::parse_definitions(bindings);
-        (!ops.is_empty()).then(|| (name.clone(), ops))
-    }).collect();
+    let parse_ops = all_parse_bindings
+        .iter()
+        .filter_map(|(name, bindings)| {
+            let ops = TypecheckContext::parse_definitions(bindings);
+            (!ops.is_empty()).then(|| (name.clone(), ops))
+        })
+        .collect();
     // Public cell outputs are fields for outside callers. A member context
     // sees its original slots and binds port names separately.
     let mut visible_slots = Cow::Borrowed(&all_type_slots);
     for (name, ports) in &all_cell_ports {
         for (port, ty) in ports {
-            visible_slots.to_mut().entry(name.clone()).or_default().push(crate::ast::top::TypeDefSlot {
-                name: port.clone(), ty: ty.clone(), bit_range: None,
-            });
+            visible_slots
+                .to_mut()
+                .entry(name.clone())
+                .or_default()
+                .push(crate::ast::top::TypeDefSlot {
+                    name: port.clone(),
+                    ty: ty.clone(),
+                    bit_range: None,
+                });
         }
     }
 
