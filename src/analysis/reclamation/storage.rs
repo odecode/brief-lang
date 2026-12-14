@@ -34,6 +34,7 @@ impl Facts for NodeSet {
 /// stores and their particular field. All writes are monotone, so updating
 /// the union at the same time as the precise slot keeps raw loads exact.
 #[derive(Clone, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct RootMemory<S> {
     pub(super) raw: S,
     pub(super) fields: BTreeMap<String, S>,
@@ -101,12 +102,23 @@ pub(crate) fn store_at<S: Facts>(
     refs: &S,
     epoch: u64,
 ) -> bool {
+    store_and_notify(points, memory, refs, epoch, |_| {})
+}
+
+pub(crate) fn store_and_notify<S: Facts>(
+    points: &S,
+    memory: &mut [RootMemory<S>],
+    refs: &S,
+    epoch: u64,
+    mut notify: impl FnMut(Node),
+) -> bool {
     let mut changed = false;
     for root in points.iter() {
         let slot = &mut memory[root];
         if slot.raw.union_with(refs) {
             slot.all.union_with(refs);
             slot.modified = epoch;
+            notify(root);
             changed = true;
         }
     }

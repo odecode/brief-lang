@@ -12,6 +12,7 @@ use crate::analysis::reclamation::owner_jobs::RootFacts;
 mod call_graph;
 mod graph;
 mod walk;
+mod worklist;
 
 /// True when every top-level initializer is a closed (literal/absent) value:
 /// no state declaration and no non-literal top-level `let` initializer.
