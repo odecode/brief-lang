@@ -144,29 +144,14 @@ mod tests {
     use super::*;
     use crate::ast::BinaryOpKind;
 
-    // The pinned solver's ordered sweeps are the reference, including its
-    // cardinality-based saturation rule and its per-store memory timestamps.
+    // Upstream main visits every rule in order and reads the full storage
+    // contents on every pass. Timestamp writes here reveal ordering changes.
     fn sweep(graph: &mut Graph, rules: &[Constraint]) {
-        let mut previous = vec![None; rules.len()];
         let mut epoch = 0;
         loop {
             let mut changed = false;
-            for (rule, last) in rules.iter().zip(&mut previous) {
-                let inputs = rule.inputs(
-                    &graph.points,
-                    &graph.constants,
-                    &graph.inexact_constants,
-                    epoch,
-                );
-                if inputs.is_some() && inputs == *last {
-                    continue;
-                }
-                let after = match (*last, inputs) {
-                    (Some((a, b, stamp)), Some((x, y, _))) if a == x && b == y => Some(stamp),
-                    _ => None,
-                };
-                *last = inputs;
-                if graph.apply(rule, after, epoch + 1, |_| {}) {
+            for rule in rules {
+                if graph.apply(rule, None, epoch + 1, |_| {}) {
                     changed = true;
                     if matches!(
                         rule,

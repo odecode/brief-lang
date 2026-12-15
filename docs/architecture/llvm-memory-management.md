@@ -101,6 +101,25 @@ D6j removes the reconstructed recursive-carrier ABI view. Carrier eligibility,
 hidden slots, seeding, and image copies read proof-approved
 `recursive_carrier_obligations` directly.
 
+## Fixed-array parameters
+
+A fixed-array argument can cross an internal LLVM call as an aggregate value.
+The callee can materialize it in the typed local parameter slot for indexed
+access and load the aggregate again when forwarding it by value. Changes to
+the local slot do not modify the caller's value. LLVM may eliminate the slot
+when its address has no observable uses.
+
+Plain-global assignments commit to their storage slot. They leave no cached
+RHS for later reads across loops, branches, or calls. LLVM can forward the
+stored value when its memory and dominance analysis proves it valid.
+
+Hosted executable state above the backend's 1 MiB stack-placement ceiling
+uses private zero-initialized module storage. This protects runtime-indexed
+arrays when LLVM must retain the aggregate. Placement depends on emitted
+state size and the target, and keeps the existing state pointer contract.
+The reactor entry also omits its unused snapshot, keeping unoptimized
+threaded builds from allocating a second state aggregate on the stack.
+
 ## Principle
 
 The LLVM backend's memory strategy is: **%State lives on the stack; heap
@@ -1582,3 +1601,25 @@ Measured (codebender TUI probe, 40 turns, frozen fixture, interleaved,
 stays barred by i64 aggregate-handle stores into `%State`; closing it needs
 per-site allocation partitioning (plan:
 `docs/plans/2026-12-06-aggregate-return-escape-partition.md`).
+
+### Tail loops across reclamation barriers (#226)
+
+Restoring the region after a recursive call leaves work on the caller's
+stack. For a barrier function already proven eligible for explicit tail
+loop lowering, suspend once before the loop and restore on return. The
+backedge stays inside that scope. A barrier alone never proves tail
+position or permits an unsafe loop-carried slot.
+
+### Ownership analysis across roots
+
+Each owner starts with an independent graph. The ordered reducer consumes
+results in declaration-key order. Typed HIR groups mutually recursive
+callees within each root and interns the resolved components only when
+reducing the results. An identically named specialized call in another
+root can have different outgoing edges.
+
+The HIR worklist subscribes reads to storage roots as aliases become known.
+Writes wake subscribers only on growth. A reader can skip older writes
+only while its aliases are unchanged. The AST solver shares the write
+operation and its modification epoch. Release HIR emission still requests
+the AST overwrite-loop proof even when full AST comparison is disabled.

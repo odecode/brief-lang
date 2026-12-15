@@ -2789,6 +2789,36 @@ fn resolve_conforming_trait_call(
     Ok(Some(result))
 }
 
+/// 2026-12-14 (#252): raw accesses use 1–8 bytes. Dynamic widths are
+/// checked at runtime. Reject invalid literals and non-integer widths here.
+fn check_raw_access_width(name: &str, args: &[Expr]) -> Result<(), TypeError> {
+    use crate::intrinsic_signatures::{RAW_ACCESS_MAX_BYTES, raw_access_width_arg};
+    let Some(index) = raw_access_width_arg(name) else {
+        return Ok(());
+    };
+    if args.len() > index + 1 {
+        return Err(TypeError::TypeMismatch {
+            expected: format!("{index} required arguments and one optional byte width"),
+            found: format!("{} arguments", args.len()),
+            context: format!("call to '{name}'"),
+        });
+    }
+    let Some(width) = args.get(index) else {
+        return Ok(());
+    };
+    let Some(bytes) = decimal_value(width) else {
+        return Ok(());
+    };
+    if (1..=RAW_ACCESS_MAX_BYTES).contains(&bytes) {
+        return Ok(());
+    }
+    Err(TypeError::TypeMismatch {
+        expected: format!("Int byte width from 1 to {RAW_ACCESS_MAX_BYTES}"),
+        found: bytes.to_string(),
+        context: format!("width of '{name}'"),
+    })
+}
+
 /// Type-check an intrinsic call against its signature.
 fn infer_intrinsic_call(
     sig: &Signature,
@@ -2821,6 +2851,9 @@ fn infer_intrinsic_call(
             }
         }
     }
+    check_raw_access_width(sig.name, args)?;
+    let raw_width = crate::intrinsic_signatures::raw_access_width_arg(sig.name);
+    let int = Type::int();
     // 2026-11-18 (issue #133): iterate the ARGUMENTS, not the signature.
     // A type-inferred intrinsic declares no parameters (`void Print#()`,
     // `SysCall#`), so the old `for … in sig.parameters` loop inferred nothing
@@ -2830,17 +2863,21 @@ fn infer_intrinsic_call(
     // String where a builder handle was declared (SIGSEGV at run time). An
     // argument that is never inferred is an argument that is never checked.
     for (i, arg) in args.iter().enumerate() {
-        let declared = sig.parameters.get(i);
+        let expected = if raw_width == Some(i) {
+            Some(&int)
+        } else {
+            sig.parameters.get(i).map(|(_, ty)| ty)
+        };
         // A bare identifier in an UNTYPED position is a token, not a value:
         // `Alloc#(want, Malloc)` names its allocation source that way. Those
         // cannot emit a call, so skipping them loses no check. Everything else
         // — a nested call above all — is inferred, because an argument that is
         // never inferred is an argument that is never typechecked.
-        if declared.is_none() && matches!(arg, Expr::Identifier(_)) {
+        if expected.is_none() && matches!(arg, Expr::Identifier(_)) {
             continue;
         }
-        let arg_ty = infer_argument(arg, declared.map(|(_, ty)| ty), ctx)?;
-        let Some((_, param_ty)) = declared else {
+        let arg_ty = infer_argument(arg, expected, ctx)?;
+        let Some(param_ty) = expected else {
             continue; // type-inferred / variadic tail: inferred, nothing to compare
         };
         let arg_str = format!("{}", arg_ty);
@@ -3562,15 +3599,17 @@ fn elaborate_stmt(stmt: &mut Statement, ctx: &mut TypecheckContext, errors: &mut
             let bound_ty = ty
                 .clone()
                 .or_else(|| expr.as_ref().and_then(|e| infer_type_only(e, ctx).ok()));
-            for n in std::iter::once(&*name).chain(names.iter()) {
-                if let Some(t) = &bound_ty {
-                    ctx.bindings.insert(n.clone(), t.clone());
-                }
+            // Synthesized single-name lets can store only the primary name.
+            let bound_names = if names.is_empty() {
+                std::slice::from_ref(&*name)
+            } else {
+                names.as_slice()
+            };
+            if let Some(t) = bound_ty {
+                ctx.bindings
+                    .extend(bound_names.iter().map(|n| (n.clone(), t.clone())));
             }
-            record_component_post_facts(expr.as_ref(), names, ctx);
-            if names.is_empty() {
-                record_call_post_facts(expr.as_ref(), name, ctx);
-            }
+            record_call_post_facts(expr.as_ref(), bound_names, ctx);
         }
         Statement::Assign(l, r) => {
             elaborate_expr(l, ctx, errors);
@@ -4691,19 +4730,18 @@ fn collect_reassigned_idents(stmt: &Statement, out: &mut Vec<String>) {
     }
 }
 
-fn record_component_post_facts(expr: Option<&Expr>, names: &[String], ctx: &mut TypecheckContext) {
+fn record_call_post_facts(expr: Option<&Expr>, names: &[String], ctx: &mut TypecheckContext) {
     let Some((contract, args)) = expr.and_then(|e| call_site(e, ctx)) else {
         return;
     };
-    let facts = crate::proof_engine::callgate::post_facts_components(&contract, &args, names);
-    ctx.known_facts.extend(facts);
-}
-
-fn record_call_post_facts(expr: Option<&Expr>, binding: &str, ctx: &mut TypecheckContext) {
-    let Some((contract, args)) = expr.and_then(|e| call_site(e, ctx)) else {
-        return;
+    let facts = match names {
+        [] => return,
+        [name] if name == "_" => return,
+        [name] => crate::proof_engine::callgate::post_facts(&contract, &args, name),
+        components => {
+            crate::proof_engine::callgate::post_facts_components(&contract, &args, components)
+        }
     };
-    let facts = crate::proof_engine::callgate::post_facts(&contract, &args, binding);
     ctx.known_facts.extend(facts);
 }
 
@@ -5361,7 +5399,7 @@ pub fn infer_statement(stmt: &Statement, ctx: &mut TypecheckContext) -> Result<(
                 }
             }
             ctx.bindings.insert(name.clone(), resolved);
-            record_call_post_facts(expr.as_ref(), name, ctx);
+            record_call_post_facts(expr.as_ref(), std::slice::from_ref(name), ctx);
             Ok(())
         }
         Statement::Assign(lhs, rhs) => {
@@ -5403,7 +5441,7 @@ pub fn infer_statement(stmt: &Statement, ctx: &mut TypecheckContext) -> Result<(
                     // value's facts and nothing re-established the new one, so
                     // the code after the guard could not prove anything about
                     // it (BUGS.md 2026-11-21, the kiosk's 41 refutations).
-                    record_call_post_facts(Some(rhs), v, ctx);
+                    record_call_post_facts(Some(rhs), std::slice::from_ref(v), ctx);
                 }
             }
             // 2026-08-09 (init kind, Phase 2): an `init` is seeded exactly once
@@ -6003,7 +6041,7 @@ fn check_let_destructure(
     for i in 0..count {
         ctx.bindings.insert(names[i].clone(), elem_types[i].clone());
     }
-    record_component_post_facts(expr.as_ref(), names, ctx);
+    record_call_post_facts(expr.as_ref(), names, ctx);
     Ok(())
 }
 
@@ -11483,6 +11521,38 @@ defn peek(xs: List<Int>, i: Int) -> Int {
              defn caller(x: Int) [x >= 1] -> Int { let y: Int = pos(x); term pos(y); };",
         )
         .expect("the callee post must prove the nested call precondition");
+    }
+
+    #[test]
+    fn guarded_foreach_infers_chained_call_results() {
+        let _deny = DenyGate::install();
+        crate::pipeline::check_source(
+            "guarded_foreach.bv",
+            r#"
+            defn home_dir() [true][term::Length > 0] -> String { term "abc"; };
+            defn session_dir(home: String) [home::Length > 0][term::Length > home::Length]
+                -> String { term home + "/sessions"; };
+            defn names(dir: String) [true][term.Count#() == 1] -> List<String> {
+                let xs: List<String> = [dir];
+                term xs;
+            };
+            defn example(fresh: Bool) [true][term >= 0] -> Int {
+                let home = home_dir();
+                when !fresh {
+                    let dir = session_dir(home);
+                    let items = names(dir);
+                    let pos = 0;
+                    foreach i in 0..items.Count#() {
+                        let item = items[i];
+                        when session_dir(home) + item == "b" { pos = i + 1; };
+                    };
+                    term pos;
+                };
+                term 0;
+            };
+            "#,
+        )
+        .expect("elaboration must retain the call result facts used to infer the loop bound");
     }
 
     /// `let m = len - s.Length` expands to its defining expression, so the

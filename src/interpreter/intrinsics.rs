@@ -497,16 +497,7 @@ pub fn execute_intrinsic(
         }
         "Load#" => {
             let addr = arg_as_i64(args, 0)? as u64;
-            let bytes = args
-                .get(1)
-                .and_then(|a| {
-                    if let Value::Atom(Atom::Int(n)) = a {
-                        Some(*n as usize)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(8);
+            let bytes = raw_access_bytes(args, 1)?;
             let data = heap
                 .read(addr, bytes)
                 .ok_or_else(|| RuntimeError::HeapError("Load# read failed".into()))?;
@@ -520,16 +511,7 @@ pub fn execute_intrinsic(
         "Store#" => {
             let addr = arg_as_i64(args, 0)? as u64;
             let val = arg_as_i64(args, 1)?;
-            let bytes = args
-                .get(2)
-                .and_then(|a| {
-                    if let Value::Atom(Atom::Int(n)) = a {
-                        Some(*n as usize)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(8);
+            let bytes = raw_access_bytes(args, 2)?;
             let data = val.to_le_bytes()[..bytes].to_vec();
             heap.write(addr, &data)
                 .map_err(|_| RuntimeError::HeapError("Store# write failed".into()))?;
@@ -757,27 +739,12 @@ pub fn execute_intrinsic(
             let a4 = arg_val(4);
             let a5 = arg_val(5);
             let a6 = arg_val(6);
-            // 2026-11-15 (issue #4, macOS): libc::syscall's first argument is
-            // c_long (i64) on Linux but c_int (i32) on macOS. The variadic
-            // arguments are c_long/c_int respectively. Cast through c_long
-            // for the first arg and each variadic arg — on Linux c_long IS
-            // i64 (no-op), on macOS c_long is i64 but the first arg wants
-            // i32 so we widen i32→i64. For the variadic args, on macOS
-            // c_int is i32; passing an i64 where i32 is expected is the
-            // original bug. The portable fix: cast each arg to the native
-            // C integer width via `as libc::c_long` for the number (i64 on
-            // both) and pass the variadics as raw i64 — the C variadic ABI
-            // on x86-64 passes all integer args in 64-bit registers, so an
-            // i64 value is always register-compatible regardless of the
-            // declared C type. The only issue is the FIRST argument, whose
-            // Rust type must match exactly.
+            // 2026-12-14 (#4): infer the fixed argument from libc (c_int
+            // on Darwin, c_long on Linux). Keep variadic words explicit
+            // until the host supplies a typed syscall adapter.
             let result = unsafe {
-                // First arg: c_long on Linux (i64), c_int on macOS (i32).
-                // Use `as` to the platform's native width — this compiles
-                // on both because Rust's `as` is a compile-time width cast.
-                let sysno_c = sysno as libc::c_long;
                 libc::syscall(
-                    sysno_c,
+                    sysno as _,
                     a1 as libc::c_long,
                     a2 as libc::c_long,
                     a3 as libc::c_long,
@@ -1273,6 +1240,20 @@ fn exec_rem(args: &[Value]) -> Result<Value, RuntimeError> {
 }
 
 // ── Argument extraction helpers ────────────────────────────────────────
+
+fn raw_access_bytes(args: &[Value], index: usize) -> Result<usize, RuntimeError> {
+    use crate::intrinsic_signatures::RAW_ACCESS_MAX_BYTES;
+    if args.get(index).is_none() {
+        return Ok(RAW_ACCESS_MAX_BYTES as usize);
+    }
+    let bytes = arg_as_i64(args, index)?;
+    if (1..=RAW_ACCESS_MAX_BYTES).contains(&bytes) {
+        return Ok(bytes as usize);
+    }
+    Err(RuntimeError::HeapError(format!(
+        "raw memory access requires a byte width from 1 to {RAW_ACCESS_MAX_BYTES}, got {bytes}"
+    )))
+}
 
 fn arg_as_i64(args: &[Value], index: usize) -> Result<i64, RuntimeError> {
     args.get(index)

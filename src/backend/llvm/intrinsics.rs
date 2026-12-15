@@ -1397,7 +1397,7 @@ fn widen_to_i64(backend: &mut LlvmBackend, out: &mut String, reg: &str, indent: 
     }
     let width = format!("i{}", backend.ctx.int_bits);
     let r = backend.fun.gen_reg();
-    writeln!(out, "{}{} = zext {} {} to i64", indent, r, width, reg).ok();
+    writeln!(out, "{}{} = zext {} {} to {BOXED_WORD}", indent, r, width, reg).ok();
     r
 }
 
@@ -1459,12 +1459,12 @@ pub(crate) fn adapt_to_ptr_width(
         //      an identifier load) or a recorded ptr — an ACTUAL pointer
         //      register: ptrtoint to width.
         let recorded = backend.fun.value_llvm_ty.get(&reg.name).cloned();
-        if recorded.as_deref() == Some("i64") {
-            if ity == "i64" {
+        if recorded.as_deref() == Some(BOXED_WORD) {
+            if ity == BOXED_WORD {
                 return reg.name.clone();
             }
             let t = backend.fun.gen_reg();
-            writeln!(out, "{}{} = trunc i64 {} to {}", indent, t, reg.name, ity).ok();
+            writeln!(out, "{}{} = trunc {BOXED_WORD} {} to {}", indent, t, reg.name, ity).ok();
             return t;
         }
         if recorded.as_deref() != Some("ptr") && matches!(reg.ty, crate::ast::Type::Ptr(_)) {
@@ -2038,22 +2038,117 @@ fn emit_string_data(
     indent: &str,
 ) -> BTypedRegister {
     let handle = backend.emit_expr(out, &args[0], indent);
+    // 2026-12-14: the String ABI fixes the byte offset, while the
+    // projected pointer follows the target. Keep this width on the value
+    // until pointer casts consume typed operands directly.
+    let width = backend.ptr_int_ty();
     let gep = backend.fun.gen_reg();
     writeln!(
         out,
-        "{}{} = getelementptr inbounds i8, ptr {}, i64 8",
-        indent, gep, handle.name
+        "{indent}{gep} = getelementptr inbounds i8, ptr {}, {width} 8",
+        handle.name
     )
     .ok();
-    // The backend stores a Ptr<T> value in an i64 register (ptrtoint at the
-    // boundary; `emit_cast` treats Ptr -> Int as an identity for that reason).
-    // Returning a raw `ptr` here breaks that convention: the caller's `as Int`
-    // would be elided and the pointer would land in an `add i64` — invalid IR.
-    writeln!(out, "{}{} = ptrtoint ptr {} to i64", indent, v, gep).ok();
+    writeln!(out, "{indent}{v} = ptrtoint ptr {gep} to {width}").ok();
+    backend.fun.record_value_width(v.to_string(), &width);
     BTypedRegister {
         name: v.to_string(),
         ty: Type::ptr(Type::bits(8)),
     }
+}
+
+// 2026-12-14 (#252): use a single constant-sized LLVM access on the
+// selected edge. Bytes adjacent to the requested range may be inaccessible.
+// The helper ABI carries all eight bytes even when target Int is 32 bits.
+const RAW_ACCESS_WORD: &str = BOXED_WORD;
+
+pub(super) fn emit_raw_access_helpers(out: &mut String) {
+    emit_raw_access_helper(
+        out,
+        "__briev_load_bytes",
+        RAW_ACCESS_WORD,
+        "",
+        emit_raw_load_case,
+    );
+    emit_raw_access_helper(
+        out,
+        "__briev_store_bytes",
+        "void",
+        &format!(", {RAW_ACCESS_WORD} %value"),
+        emit_raw_store_case,
+    );
+}
+
+fn emit_raw_access_helper(
+    out: &mut String,
+    name: &str,
+    result: &str,
+    value: &str,
+    emit_case: fn(&mut String, usize),
+) {
+    use crate::intrinsic_signatures::RAW_ACCESS_MAX_BYTES;
+    if !out.contains(&format!("call {result} @{name}(")) {
+        return;
+    }
+    writeln!(
+        out,
+        "define internal {result} @{name}(ptr %address, {RAW_ACCESS_WORD} %width{value}) alwaysinline {{"
+    )
+    .ok();
+    writeln!(out, "entry:\n  switch {RAW_ACCESS_WORD} %width, label %invalid [").ok();
+    for bytes in 1..=RAW_ACCESS_MAX_BYTES {
+        writeln!(out, "    {RAW_ACCESS_WORD} {bytes}, label %bytes{bytes}").ok();
+    }
+    writeln!(
+        out,
+        "  ]\ninvalid:\n  call void @llvm.trap()\n  unreachable"
+    )
+    .ok();
+    for bytes in 1..=RAW_ACCESS_MAX_BYTES {
+        writeln!(out, "bytes{bytes}:").ok();
+        emit_case(out, bytes as usize * 8);
+    }
+    writeln!(out, "}}").ok();
+}
+
+fn emit_raw_load_case(out: &mut String, bits: usize) {
+    writeln!(out, "  %read{bits} = load i{bits}, ptr %address, align 1").ok();
+    if bits < 64 {
+        writeln!(
+            out,
+            "  %wide{bits} = zext i{bits} %read{bits} to {RAW_ACCESS_WORD}\n  ret {RAW_ACCESS_WORD} %wide{bits}"
+        )
+        .ok();
+    } else {
+        writeln!(out, "  ret {RAW_ACCESS_WORD} %read{bits}").ok();
+    }
+}
+
+fn emit_raw_store_case(out: &mut String, bits: usize) {
+    let stored = if bits < 64 {
+        writeln!(out, "  %narrow{bits} = trunc {RAW_ACCESS_WORD} %value to i{bits}").ok();
+        format!("%narrow{bits}")
+    } else {
+        "%value".to_string()
+    };
+    writeln!(
+        out,
+        "  store i{bits} {stored}, ptr %address, align 1\n  ret void"
+    )
+    .ok();
+}
+
+fn raw_width_word(
+    backend: &mut LlvmBackend,
+    out: &mut String,
+    expr: &Expr,
+    indent: &str,
+) -> String {
+    let width = backend.emit_expr(out, expr, indent);
+    let source = backend.emitted_operand_width(out, &width);
+    backend
+        .convert_int_width(out, indent, &width.name, &source, RAW_ACCESS_WORD)
+        .unwrap_or(width.name)
 }
 
 fn emit_load(
@@ -2071,17 +2166,35 @@ fn emit_load(
     // address SSA value.
     let addr_op = adapt_to_ptr_width(backend, out, &addr_reg, indent);
     let ptr = backend.canonical_ptr(out, indent, &addr_op);
-    let bytes = args
-        .get(1)
-        .and_then(|a| {
-            if let Expr::Decimal(n) = a {
-                Some(*n as usize)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(8);
-    writeln!(out, "{}{} = load i{}, ptr {}", indent, v, bytes * 8, ptr).ok();
+    let bytes = match args.get(1) {
+        None => crate::intrinsic_signatures::RAW_ACCESS_MAX_BYTES,
+        Some(Expr::Decimal(bytes))
+            if (1..=crate::intrinsic_signatures::RAW_ACCESS_MAX_BYTES).contains(bytes) =>
+        {
+            *bytes
+        }
+        Some(width) => {
+            let width = raw_width_word(backend, out, width, indent);
+            writeln!(
+                out,
+                "{indent}{v} = call {RAW_ACCESS_WORD} @__briev_load_bytes(ptr {ptr}, {RAW_ACCESS_WORD} {width})"
+            )
+            .ok();
+            return BTypedRegister {
+                name: narrow_int_result(backend, out, v, indent),
+                ty: Type::int(),
+            };
+        }
+    } as usize;
+    writeln!(
+        out,
+        "{}{} = load i{}, ptr {}, align 1",
+        indent,
+        v,
+        bytes * 8,
+        ptr
+    )
+    .ok();
     // 2026-10-06 (wasm32): Load# declares `-> Int`, and Int is i{int_bits}
     // (i32 on wasm32) — but the loaded slot width is ABI-fixed (the String
     // `[len]` header is 8 bytes everywhere). Adapt the loaded value to the
@@ -2138,16 +2251,35 @@ fn emit_store(
     // address SSA value.
     let addr_op = adapt_to_ptr_width(backend, out, &addr_reg, indent);
     let ptr = backend.canonical_ptr(out, indent, &addr_op);
-    let bytes = args
-        .get(2)
-        .and_then(|a| {
-            if let Expr::Decimal(n) = a {
-                Some(*n as usize)
+    let bytes = match args.get(2) {
+        None => crate::intrinsic_signatures::RAW_ACCESS_MAX_BYTES,
+        Some(Expr::Decimal(bytes))
+            if (1..=crate::intrinsic_signatures::RAW_ACCESS_MAX_BYTES).contains(bytes) =>
+        {
+            *bytes
+        }
+        Some(width) => {
+            let width = raw_width_word(backend, out, width, indent);
+            let source = backend.emitted_operand_width(out, &val);
+            let value = if source == RAW_ACCESS_WORD {
+                val.name
             } else {
-                None
-            }
-        })
-        .unwrap_or(8);
+                let wide = backend.fun.gen_reg();
+                writeln!(out, "{indent}{wide} = sext {source} {} to {RAW_ACCESS_WORD}", val.name).ok();
+                wide
+            };
+            writeln!(
+                out,
+                "{indent}call void @__briev_store_bytes(ptr {ptr}, {RAW_ACCESS_WORD} {width}, {RAW_ACCESS_WORD} {value})"
+            )
+            .ok();
+            writeln!(out, "{indent}{v} = add {RAW_ACCESS_WORD} 0, 0").ok();
+            return BTypedRegister {
+                name: v.to_string(),
+                ty: Type::void(),
+            };
+        }
+    } as usize;
     // 2026-09-09 (Family A): narrow stores must TRUNC the i64 value first —
     // `store i8 <i64 reg>` is invalid IR. (VolatileStore# already
     // width-adapts; plain Store# never hit a sub-word width until the
@@ -2157,7 +2289,7 @@ fn emit_store(
     // width — Int is i32 on wasm32, so an 8-byte slot (the String `[len]`
     // ABI) needs a WIDENING of the Int value, and the source type is the
     // register's actual LLVM type, never a hardcoded i64.
-    let val_ty = backend.llvm_type(&val.ty);
+    let val_ty = backend.emitted_operand_width(out, &val);
     let val_w = val_ty
         .strip_prefix('i')
         .and_then(|n| n.parse::<usize>().ok())
@@ -2186,7 +2318,12 @@ fn emit_store(
     } else {
         val.name.clone()
     };
-    writeln!(out, "{}store i{} {}, ptr {}", indent, slot_w, stored, ptr).ok();
+    writeln!(
+        out,
+        "{}store i{} {}, ptr {}, align 1",
+        indent, slot_w, stored, ptr
+    )
+    .ok();
     writeln!(out, "{}{} = add i64 0, 0", indent, v).ok();
     BTypedRegister {
         name: v.to_string(),
@@ -3090,7 +3227,7 @@ pub(crate) fn resolve_syscall_number(op: &str, triple: &str) -> Option<i64> {
 ///
 /// 2026-12-09 (syscall-table-config): the triple→section mapping lives in the
 /// `[lookup]` table of `config/syscall-table.toml`. A triple with no mapping
-/// (e.g. wasm32) returns `None` — the caller treats it as an ordinary
+/// (e.g. an unknown target) returns `None` — the caller treats it as an ordinary
 /// runtime-value argument, which pairs with the `@briev_syscall` C fallback.
 fn syscall_table_section(triple: &str) -> Option<&'static str> {
     static TABLE: std::sync::OnceLock<toml::Value> = std::sync::OnceLock::new();
@@ -5228,9 +5365,11 @@ mod syscall_table_tests {
             resolve_syscall_number("Socket", "x86_64-unknown-linux-gnu"),
             Some(41)
         );
-        // Unknown triple: None (the caller emits an ordinary runtime value
+        // Unmapped operation: None (the caller emits an ordinary runtime value
         // arg, pairing with the @briev_syscall C fallback).
         assert_eq!(resolve_syscall_number("Read", "wasm32-unknown-wasi"), None);
+        assert_eq!(quoted_syscall_op(b"Exit", "wasm32-unknown-wasi"), Some(231));
+        assert_eq!(quoted_syscall_op(b"ExitGroup", "wasm32-unknown-wasi"), Some(231));
     }
 
     /// 2026-12-09 (endprogram segfault): the stdlib spells syscalls by op name
@@ -5373,7 +5512,7 @@ mod syscall_table_tests {
             resolve_syscall_number("Openat", "aarch64-unknown-linux-gnu"),
             Some(56)
         );
-        // In the table but on a triple with no mapping (wasm32).
+        // The wasm host has no Read operation.
         assert_eq!(
             resolve_syscall_number("Read", "wasm32-unknown-unknown"),
             None

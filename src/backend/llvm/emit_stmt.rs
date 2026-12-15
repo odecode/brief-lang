@@ -9,7 +9,7 @@ use crate::ast::top::StmtMatchArm;
 use crate::ast::{Expr, Statement, Type};
 use crate::backend::llvm::{
     LlvmBackend, TypedRegister,
-    emit_expr::{ArgsView, ExprView, member_briev_name},
+    emit_expr::{ArgsView, ExprView, StructImageKey, member_briev_name},
 };
 use std::fmt::Write;
 
@@ -3119,7 +3119,7 @@ pub(crate) fn emit_assign_statement(
                     let llvm_ty = backend.llvm_type(&field_ty);
                     let rhs_reg = backend.emit_expr(out, rhs, indent);
                     let ptr = backend.fun.gen_reg();
-                    writeln!(out, "{}{} = inttoptr i64 {} to ptr", indent, ptr, addr).ok();
+                    backend.inttoptr_word(out, indent, &ptr, &addr.to_string());
                     writeln!(
                         out,
                         "{}store volatile {} {}, ptr {}",
@@ -3474,14 +3474,11 @@ pub(crate) fn emit_assign_statement(
                 // longer-lived than the producing frame — own the image.
                 let owned = own_enum_for_state(backend, out, indent, &val.ty.clone(), &val);
                 backend.emit_state_store_i64(out, indent, name, &owned.name.clone());
-                backend
-                    .fun
-                    .last_val_temps
-                    .insert(name.clone(), val.name.clone());
-                backend
-                    .fun
-                    .last_val_types
-                    .insert(name.clone(), val.ty.clone());
+                // 2026-12-15 (#255): as for a reactor field, an emitted
+                // store commits the value to memory. This assignment's SSA
+                // value cannot be forwarded through a loop or conditional
+                // merge. Reintroduce forwarding only with memory and
+                // dominance facts for each use.
                 return TypedRegister {
                     name: val.name,
                     ty: Type::void(),
@@ -4143,12 +4140,11 @@ fn emit_let_value(
     e: &Expr,
     value: &LetValue<'_>,
 ) -> TypedRegister {
-    if let LetValue::Hir(Some(h), _) = value {
-        if crate::backend::hir_emit_enabled() {
-            if let Some(reg) = backend.emit_hir_operand(out, h, indent) {
-                return reg;
-            }
-        }
+    if let LetValue::Hir(Some(h), _) = value
+        && crate::backend::hir_emit_enabled()
+        && let Some(reg) = backend.emit_hir_operand(out, h, indent)
+    {
+        return reg;
     }
     backend.emit_expr(out, e, indent)
 }
@@ -4166,7 +4162,31 @@ fn emit_let_value_at(
     declared: Option<&Type>,
 ) -> TypedRegister {
     backend.prime_float_literal_width(declared, e);
-    let reg = emit_let_value(backend, out, indent, e, value);
+    // 2026-12-14 (#196): pass this literal's applied key directly to both
+    // image writers. The base may store a handle where this instance projects
+    // an inline field. Retire when the operand carries its own layout key.
+    let reg = backend.with_enum_input(|backend| {
+        let (Some(Type::Applied(base, args)), Expr::StructLiteral { type_name, fields, .. }) =
+            (declared, e)
+        else {
+            return emit_let_value(backend, out, indent, e, value);
+        };
+        if base != type_name || args.is_empty() {
+            return emit_let_value(backend, out, indent, e, value);
+        }
+        let layout = backend.ensure_mono(base, args);
+        let key = StructImageKey {
+            source: base,
+            layout: &layout,
+        };
+        if let LetValue::Hir(Some(h), _) = value
+            && crate::backend::hir_emit_enabled()
+            && let crate::hir::expr::HirExprKind::StructLiteral { fields, .. } = &h.kind
+        {
+            return backend.emit_hir_struct_literal(out, key, fields, indent);
+        }
+        backend.emit_struct_literal_image(out, key, fields, indent)
+    });
     // Defensive: only a literal leaf consumes the prime, so clear whatever
     // survived (a declined HIR operand path can skip the leaf entirely).
     backend.fun.pending_float_width = None;

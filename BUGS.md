@@ -1,3 +1,147 @@
+## 2026-12-15 — inferred call results disappeared during operator elaboration (#257)
+
+The checker proved that `home_dir()` returned a nonempty string, but operator
+elaboration treated an ordinary single-name `let` as tuple destructuring and
+lost the length fact. It could no longer prove the precondition of
+`session_dir(home)`, so it skipped the inferred bindings for `dir` and then
+`items`. The foreach range reported `items` as undefined. Elaboration now
+records the callee's postcondition on the whole result of a single-name binding
+and projects components only for destructuring.
+
+## 2026-12-15 — large hosted reactor state exhausted the process stack (#256)
+
+A runtime loop filled a 16 MiB state array, then read a runtime-selected
+element. The optimized executable still retained the aggregate and faulted
+with an 8 MiB stack limit. Place large hosted executable state in a private
+zero-initialized module global. Keep the existing small-state path.
+
+The thread-pinned reactor also emitted an unused snapshot of that state. Its
+stack allocation survived `--safe` builds and faulted at the same stack
+limit. Remove the snapshot and its copy from the shared reactor entry.
+
+## 2026-12-15 — plain globals reused stale or non-dominating values (#255)
+
+A plain global assignment cached its RHS in the per-statement SSA map even
+after storing it. A loop could read the preheader value on each iteration or
+return an iteration value on the zero-trip edge. Reads of stored plain globals
+now resolve through the same memory boundary as reactor fields. LLVM may
+forward a store when its memory and dominance analysis licenses the rewrite.
+
+## 2026-12-14 — raw memory width and fixed-array parameters (#252, #253)
+
+A runtime raw access width silently became eight bytes in LLVM. Keep direct
+literal-width accesses and dispatch runtime widths to the exact access before
+touching memory. Validate the same width range in the checker and interpreter.
+Fixed-array parameters arrived by value but indexing treated the incoming
+operand as a pointer. Bind their values in the existing typed local slots so
+indexing and forwarding each consume the correct representation.
+
+## 2026-12-14 — native recursion and accelerator runner (#226, #248)
+
+Restoring a region after a self-call prevented tail elimination and exhausted
+a 1 MiB stack at three million steps. Lower eligible barrier functions as
+loops within the suspension. The PTX host runner also evaluated uncalled
+prelude transactions as reactor roots, failing on an unbound list method.
+Restrict the schedule and runner to reactive nodes.
+
+## 2026-12-14 — wasm32 string access and termination
+
+StringData# emitted a 64-bit address consumed by 32-bit pointer arithmetic.
+Use the target pointer width while retaining the string header offset.
+Resolve ExitGroup through the wasm host table so exit sends the host
+operation number instead of a string address.
+
+## 2026-12-14 — countdown exit used a body register and fired on empty loops
+
+LLVM rejected nbody_newton_soa and the reduced countdown_exit fixture. The exit store used the header phi, but the following print resolved a pending iteration value that did not dominate the exit. End iteration facts at the exit. The reduced fixture also printed 0 when the entry condition was false. Guard post-loop effects separately from unconditional cleanup.
+
+## 2026-12-14 — typed generic literal and projection disagreed (#196)
+
+Both emission modes allocated 16 bytes, stored n at byte 8 and loaded at byte 16. The normal link happened to print 7. Standalone builds at -O0, -O2 and -O3 did not. Select the applied key at this construction site, without imposing one layout on all instances.
+
+## 2026-12-14 — pinned processes printed results but never terminated
+
+The full run had 4,936 passes and 14 failures, including three pinned programs stopped after over an hour. Each printed its expected value but Exit left other workers alive. Changing only exit_prog to ExitGroup in the emitted code restored successful termination (6, 42, 9). Use the target-resolved process exit for endprogram and fatal paths, and bound the linked fixture executions.
+
+## 2026-12-14 — live enum inputs overwritten by return construction (#231)
+
+Match-arm locals and sibling call arguments borrowed the enclosing return image. The second call replaced 37 with 5, yielding 10 rather than 42. A nested payload call could also overwrite an in-progress constructor. Scope forwarding to exclude these inputs, retaining direct return forwarding. Regression: tests/fixtures/enum_live.bv in both emission modes.
+
+## 2026-12-14 — imported enum methods (#239) and GPU validation roots (#240)
+
+Qualified imported constructors in impl methods reached native method dispatch and panicked. Resolve method contracts and bodies after imports, as for free definitions.
+
+The GPU driver rejected host-only prelude calls before kernel selection. Validate from the same roots as the device capability check, retaining transitive calls. This does not add device lowering for Count#.
+
+## 2026-12-14 — implicit file mapping imports broke standalone stdlib checks
+
+After the memory stub gained filesystem dependencies, both preludes pulled Result.unwrap into option.bv and syscall constants back into syscall.bv. Require an explicit memory module import instead. The active-source conformance sweep checks both affected modules.
+
+## 2026-12-14 — Rendered Briev loses component node dispatch (OPEN)
+
+Found while building the [README thermal monitor](examples/readme/thermal-monitor.rbv).
+[SPEC §21.4](spec/SPEC.md#214-directives) describes reactive component nodes as
+participating in the same concurrency rules as view event handlers.
+
+Save this as `sensor-node.rbv` and run
+`./target/debug/brievc build sensor-node.rbv --out /tmp/briev-sensor-node`.
+
+```briev
+obj Sensor {
+    reading: Int;
+    alarm: Bool;
+
+    txn advance [reading < 75][reading == 82] {
+        reading = 82;
+        term;
+    }
+
+    node latch [reading >= 75 && !alarm][alarm] {
+        alarm = true;
+        term;
+    }
+}
+
+render Sensor {
+    <p b-text="reading"></p>
+    <output b-show="alarm">Latched</output>
+    <button b-trigger:click="advance">Next sample</button>
+}
+
+let station: Sensor = Sensor { reading: 61, alarm: false };
+<view><station /></view>
+```
+
+Open `/tmp/briev-sensor-node/sensor-node.html` in Chromium and click **Next sample**.
+The reading changes from 61 to 82. The `latch` guard is then true, so the node
+should fire and display **Latched**. On the local `07ad74167` baseline build,
+the badge stayed hidden after the click and a 500 ms wait. The build succeeded
+with this warning:
+
+```text
+warning: transaction 'latch_station' is never dispatched — plain top-level txns do not fire in the tick loop.
+```
+
+**Related code-generation failure.** Move `latch` outside `obj Sensor`, after
+the declaration of `station`, and qualify its field accesses:
+
+```briev
+node latch [station.reading >= 75 && !station.alarm][station.alarm] {
+    station.alarm = true;
+    term;
+}
+```
+
+Building that variation exits 101 and reports
+`field access '.reading' on non-struct type 'Int' reached codegen`. The two
+variants share a reproducer. Their underlying causes have yet to be established.
+
+A regression check should click **Next sample** and observe both 82 and the
+visible latch for the member-node case. The top-level case needs a separate
+check for qualified field reads and writes through the mounted instance.
+The README example currently latches the alarm in the transactions that
+update the reading and threshold.
+
 ## 2026-12-13 — two compiler defects surfaced by the scratch-path sweep (OPEN, pre-existing)
 
 Both suites are outside `QUICK_INTEGRATIONS`, so nothing compiled them per commit;
@@ -19708,3 +19852,39 @@ accept either Int (raw number) or String (op name) for the first arg.
 is designed to catch — valid IR on x86_64, wrong behavior on aarch64. The G2
 gate will fail when it runs the aarch64 binary and detects the hang/mismatch.
 
+
+## 2026-12-14 — macOS interpreter syscall number (#4)
+
+Apple Silicon cargo check rejected a c_long argument to the fixed c_int
+parameter of libc::syscall (E0308). Infer the parameter from the target
+declaration. The variadic arguments retain their explicit word widths.
+
+## 2026-12-14 — cross-output coverage and shared benchmark objects
+
+The native CI job lacked the AArch64 linker and emulator. The ten-file
+sample yielded four runnable programs against a floor of five. Compare
+the documented sample and require a completed target result for every
+native reference, including the former generic-layout failure. During
+benchmarking a concurrent link lost its runtime object to global cache
+cleanup. The harness now cleans only its own named build outputs.
+
+The Python native shim lacked Bool templates and called the exported
+function with an undeclared parameter. Marshal Python bool through the
+declared i8 ABI and check the argument count before reading fastcall slots.
+
+## 2026-12-14 — cgo Bool input (#2)
+
+Go rejects direct conversion of bool to C.int8_t. The Go adapter now
+maps false and true to 0 and 1 before calling the exported function.
+The round trip exercises both inputs against the linked archive.
+
+## 2026-12-14 — collection drain heap corruption and false benchmark wins
+
+Synthesized extraction read the last element without reducing the count.
+A balanced drain omitted the growth guard, writing past the 16-slot buffer
+on iteration 16. Check empty extraction, commit the count before returning,
+and exclude unproved reads, custom arrows and unsafe siblings from the proof.
+
+The old timer accepted crashes as fast runs after an empty five-step check.
+Check both bounds, both subprocess exits and diagnostics, and withhold the
+ratio on failure. The harness returns failure after reporting all rows.

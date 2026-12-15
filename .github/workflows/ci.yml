@@ -125,6 +125,12 @@ jobs:
       - uses: ./.github/actions/use-ci-compiler
         with:
           artifact: ${{ needs.compiler.outputs.artifact }}
+      # The producer's binary can predate this checkout. Build against
+      # the local sources before ir_skeleton checks their modification times.
+      - name: Build and verify the workspace compiler
+        run: |
+          cargo build --release --bin brievc
+          target/release/brievc freshness
       - name: All-target tests
         run: cargo nextest run --all -j 4 2>&1 | tee target/ci-evidence/workspace.log
       - name: Binary tests
@@ -162,6 +168,9 @@ jobs:
       - uses: ./.github/actions/use-ci-compiler
         with:
           artifact: ${{ needs.compiler.outputs.artifact }}
+      - name: Install AArch64 linker, runtime and emulator
+        if: matrix.check == 'cross-output'
+        run: sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - name: Native gate
         env:
           CHECK: ${{ matrix.check }}
@@ -283,10 +292,10 @@ jobs:
           path: /tmp/counsel-check.log
           if-no-files-found: ignore
 
-    gates:
+  gates:
     name: Default gates
     if: always()
-    needs: [gate-controls, verifier, library, compiler, workspace, native, browser, contracts]
+    needs: [gate-controls, verifier, library, compiler, workspace, native, browser, contracts, counsel]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

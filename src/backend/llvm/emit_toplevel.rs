@@ -1564,7 +1564,8 @@ impl LlvmBackend {
         // loop scopes its frame per iteration — the lowering IS the
         // iteration-boundary consumer the recursion guard asks for.
         let iteration = self.ctx.iteration_regions.contains(&d.name);
-        if !carrier_eligible && !plain_wasm && !owned_carrying && !iteration {
+        let barrier = self.ctx.barrier_loops.contains(&d.name);
+        if !carrier_eligible && !plain_wasm && !owned_carrying && !iteration && !barrier {
             return false;
         }
         self.ctx.tail_loop.is_lowerable(&d.name)
@@ -2357,6 +2358,8 @@ impl LlvmBackend {
         // main's frame; the global is the only state they can share).
         if self.ctx.state_is_global {
             writeln!(out, "@__briev_state = global %State zeroinitializer").ok();
+        } else if self.large_host_state_uses_static_storage() {
+            writeln!(out, "@__briev_state = private global %State zeroinitializer, align 8").ok();
         }
     }
 
@@ -5486,7 +5489,11 @@ impl LlvmBackend {
         self.fun.ssa_old_float_regs.clear();
         for (i, (n, t)) in d.parameters.iter().enumerate() {
             let raw = format!("%arg{}", i);
-            if Self::parameter_is_reassigned(&d.body, n) {
+            // 2026-12-14 (#253): fixed arrays arrive as values. Use the
+            // existing typed slot so indexing sees a local address and
+            // forwarding still loads the by-value argument.
+            if self.vector_array_llvm_type(t).is_some() || Self::parameter_is_reassigned(&d.body, n)
+            {
                 self.bind_mutable_parameter(out, n, t, &raw);
                 continue;
             }
@@ -6104,6 +6111,11 @@ impl LlvmBackend {
     pub(crate) fn definition_may_trap(stmts: &[Statement]) -> bool {
         fn expr_may_trap(expr: &Expr) -> bool {
             match expr {
+                Expr::Call(name, args, _) => {
+                    crate::intrinsic_signatures::raw_access_width_arg(name)
+                        .and_then(|index| args.get(index))
+                        .is_some_and(|width| !matches!(width, Expr::Decimal(_)))
+                }
                 Expr::Block(body) => body.iter().any(stmt_may_trap),
                 Expr::If(_, then_expr, else_expr) => {
                     expr_may_trap(then_expr) || else_expr.as_deref().map_or(false, expr_may_trap)
@@ -8504,11 +8516,13 @@ impl LlvmBackend {
             // (argmemonly, nofree, nosync, nounwind).
             let _ = write!(out, ", {} %arg{}", self.llvm_type(t), i);
         }
-        // 2026-07-04: Use #8 (argmemonly) for callable transactions.
-        // Callable txns never access @link trigger globals — they only
-        // read/write through %state. argmemonly tells LLVM the function
-        // only accesses memory through its pointer arguments.
-        writeln!(out, ") local_unnamed_addr #8{} {{", inline_str).ok();
+        // A runtime raw access can trap inside a callable transaction too.
+        let attributes = if Self::definition_may_trap(&txn.body) {
+            "#15"
+        } else {
+            "#8"
+        };
+        writeln!(out, ") local_unnamed_addr {attributes}{inline_str} {{").ok();
         writeln!(out, "  entry:").ok();
         self.emit_body_prologue(out, &txn.body, PrologueOpts::default());
 
